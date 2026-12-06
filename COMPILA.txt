@@ -1,0 +1,8 @@
+set CMAKE=\tools\cmake-3.28.3\bin\cmake.exe
+
+%CMAKE% -S blend2d -B blend2d/build/Release -DCMAKE_BUILD_TYPE=Release -DBLEND2D_TEST=ON
+%CMAKE% --build blend2d/build/Release --config Release
+
+
+.. poi copia dll e lib in BuildSupport 
+… ricompila tclBlend2d
