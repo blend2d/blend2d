@@ -282,6 +282,32 @@ BL_API_IMPL const uint8_t* bl_path_get_control_data_rev(const BLPathCore* self) 
   return get_control_data_rev(self);
 }
 
+BL_API_IMPL BLPathPosition bl_path_mark_position(BLPathCore* self) noexcept {
+  BLPathPosition P;
+  P = { bl_path_get_vertex_data_size(self) ,bl_path_get_control_data_size(self) };
+  return P;
+}
+
+BL_API_IMPL BLResult bl_path_truncate(BLPathCore* self, BLPathPosition mark) noexcept {
+	BL_USING_DETAIL(bl::PathDetail);
+  BLPathPosition curr = bl_path_mark_position(self);
+	if (
+    mark.vertex_offset > curr.vertex_offset
+		||
+    mark.control_offset > curr.control_offset
+	) {
+// todo: find a better error-code  ...
+		return bl_make_error(BL_ERROR_NOT_PERMITTED);
+	}
+   // do nothing if offset is not changed
+   // moreover it prevents a runtime error when control_offset is 0 (and then object is not initialized)
+  if ( mark.control_offset != curr.control_offset ) {
+	set_data_sizes(self,mark.vertex_offset,mark.control_offset);
+	clear_flags(self);
+  }
+	return BL_SUCCESS;
+}
+
 // Path - API - Clear
 // ==================
 

@@ -255,6 +255,8 @@ BL_API const BLPoint* BL_CDECL bl_path_get_vertex_data(const BLPathCore* self) B
 BL_API const uint8_t* BL_CDECL bl_path_get_control_data_rev(const BLPathCore* self) BL_NOEXCEPT_C BL_PURE;
 BL_API BLResult BL_CDECL bl_path_clear(BLPathCore* self) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_shrink(BLPathCore* self) BL_NOEXCEPT_C;
+BL_API BLPathPosition bl_path_mark_position(BLPathCore* self) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_path_truncate(BLPathCore* self, BLPathPosition sizes) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_reserve_byte_size(BLPathCore* self, size_t byte_size) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_reserve_byte_size_for_append(BLPathCore* self, size_t append_byte_size) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_assign_move(BLPathCore* self, BLPathCore* other) BL_NOEXCEPT_C;
@@ -321,7 +323,7 @@ BL_EXTERN_C_END
 #ifdef __cplusplus
 
 //! 2D vector path [C++ API].
-class BLPath final : public BLPathCore {
+class BLPath /* final */ : public BLPathCore {
 public:
   //! \name Path Segments
   //! \{
@@ -565,6 +567,16 @@ public:
   //! Shrinks the capacity of the path to fit the current usage.
   BL_INLINE_NODEBUG BLResult shrink() noexcept {
     return bl_path_shrink(this);
+  }
+
+  // Save the current path's size ; used in conjunction with later truncate() method.
+  BL_INLINE_NODEBUG BLPathPosition mark_position() noexcept {
+    return bl_path_mark_position(this);
+  }
+
+  //! Remove all the segments from a given position onwards.
+  BL_INLINE_NODEBUG BLResult truncate(BLPathPosition mark) noexcept {
+    return bl_path_truncate(this, mark);
   }
 
   //! Reserves the capacity of the path to the given `byte_size` - which combines vertices and control data.
@@ -1436,6 +1448,19 @@ public:
 
   //! Returns a vertex at the given `index`. Similar to `vertex_ptr()`, but the index is already applied.
   BL_INLINE_NODEBUG BLPoint vertex(auto index) const noexcept { return _vertex_ptr[index]; }
+
+  //! Returns the number of vertex of the command the iterator points to at the moment.
+  BL_INLINE_NODEBUG size_t vertex_count() const noexcept {
+    return (command()>>2) & 0x03;
+  }
+
+  //! Advances both control data pointer and vertex pointer.
+  BL_INLINE_NODEBUG void advance() noexcept {
+    advance_vertex_and_control(
+      vertex_count(),
+      command()!=BL_PATH_CMD_CONIC ? 1 : bl::PathDetail::PathAdvance<BL_PATH_CMD_CONIC>::kControlSize
+    );
+  }
 
   //! Returns conic weight.
   //!
