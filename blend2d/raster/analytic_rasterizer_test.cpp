@@ -13,11 +13,51 @@
 #include <blend2d/core/string.h>
 #include <blend2d/pipeline/pipe_defs_p.h>
 #include <blend2d/raster/analytic_rasterizer_p.h>
+#include <blend2d/raster/edge_builder_p.h>
 
 // RasterEngine - AnalyticRasterizer - Tests
 // =========================================
 
 namespace bl::RasterEngine {
+
+TEST_CASE(rendering_stroke_quad_runs) {
+  // Coordinates are already in fixed-point units. The first 15 quads fit in two runs.
+  constexpr int kExtent = 16 * Pipeline::A8Info::kScale;
+  constexpr int kX = kExtent / 2;
+  BLPath outline;
+  EXPECT_OK(outline.move_to(kX, 64));
+  for (int i = 1; i <= 15; ++i) {
+    EXPECT_OK(outline.quad_to(kX, i * 128, kX, i * 128 + 64));
+  }
+  // The pending quad after the second run crosses the clip.
+  EXPECT_OK(outline.quad_to(kX, kExtent + 128, kX, kExtent + 256));
+
+  constexpr int y[] = {64, 1600, 1984, kExtent};
+  constexpr size_t counts[] = {13, 4, 2};
+  for (uint32_t sign_bit = 0; sign_bit <= 1; ++sign_bit) {
+    ArenaAllocator arena(1024);
+    EdgeList<int> band {};
+    EdgeStorage<int> storage;
+    storage.init_data(&band, 1, 1, 16);
+    EdgeBuilder<int> builder(&arena, &storage, BLBox(0, 0, kExtent, kExtent), 1.0);
+    BLMatrix2D transform(1.0, 0.0, 0.0, sign_bit ? -1.0 : 1.0, 0.0, sign_bit ? kExtent : 0);
+
+    builder.begin();
+    EXPECT_OK(builder.add_stroke_outline(outline.view(), transform, BL_TRANSFORM_TYPE_SCALE));
+    EXPECT_OK(builder.done());
+
+    const EdgeVector<int>* edge = band.first();
+    for (size_t i = 0; i < BL_ARRAY_SIZE(counts); ++i) {
+      EXPECT_TRUE(edge != nullptr);
+      EXPECT_EQ(edge->count(), counts[i]);
+      EXPECT_EQ(edge->sign_bit(), sign_bit);
+      EXPECT_EQ(edge->pts[0].y, sign_bit ? kExtent - y[i + 1] : y[i]);
+      EXPECT_EQ(edge->pts[edge->count() - 1].y, sign_bit ? kExtent - y[i] : y[i + 1]);
+      edge = edge->next;
+    }
+    EXPECT_TRUE(edge == nullptr);
+  }
+}
 
 static bool check_rasterizer_state(const AnalyticState& a, const AnalyticState& b) noexcept {
   int yDltMask = (a._dy >= a._dx) ? 255 : -1;

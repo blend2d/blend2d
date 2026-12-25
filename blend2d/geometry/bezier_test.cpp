@@ -70,6 +70,31 @@ TEST_CASE(geometry_quad_parameter_at_angle) {
     EXPECT_EQ(quad_parameter_at_angle(points, 0.2), 1.0);
 }
 
+TEST_CASE(geometry_quad_offset_cusps) {
+  // For B'(t) = (1, 4*t - 2), the minimum curvature radius is 1/4 at t = 1/2.
+  const QuadDerivativeCoefficients dc {BLPoint(0.0, 4.0), BLPoint(1.0, -2.0)};
+  constexpr double t_min = Math::kCurveMinT;
+  constexpr double t_max = Math::kCurveMaxT;
+  double ts[2] {};
+
+  EXPECT_EQ(quad_offset_cusp_ts(dc, 0.01, ts, t_min, t_max), 0u);
+  EXPECT_EQ(quad_offset_cusp_ts(dc, 0.25 - 1e-8, ts, t_min, t_max), 0u);
+
+  EXPECT_EQ(quad_offset_cusp_ts(dc, 0.25 + 1e-8, ts, t_min, t_max), 2u);
+  EXPECT_LT(ts[0], 0.5);
+  EXPECT_GT(ts[1], 0.5);
+
+  EXPECT_EQ(quad_offset_cusp_ts(dc, 2.0, ts, t_min, t_max), 2u);
+  double dt = Math::sqrt(3.0) * 0.25;
+  EXPECT_LE(bl_abs(ts[0] - (0.5 - dt)), 1e-14);
+  EXPECT_LE(bl_abs(ts[1] - (0.5 + dt)), 1e-14);
+
+  // For B'(t) = (1, 4*t + 2), both real roots are negative. The solver clamps the first to t_min.
+  const QuadDerivativeCoefficients before_start {BLPoint(0.0, 4.0), BLPoint(1.0, 2.0)};
+  EXPECT_EQ(quad_offset_cusp_ts(before_start, 2.0, ts, t_min, t_max), 1u);
+  EXPECT_EQ(ts[0], t_min);
+}
+
 TEST_CASE(geometry_quad_parameter_at_length) {
   // Arc-length quadrature and inversion operate on curves whose tangent rotation is already small.
   static const BLPoint curves[][3] = {

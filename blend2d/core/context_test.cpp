@@ -10,6 +10,7 @@
 #include <blend2d/core/gradient_p.h>
 #include <blend2d/core/image_p.h>
 #include <blend2d/core/pattern_p.h>
+#include <blend2d/geometry/bezier_p.h>
 
 // Context - Tests
 // ===============
@@ -429,6 +430,154 @@ TEST_CASE(core_context_stroke_options_lifetime) {
 
   EXPECT_OK(ctx.end());
   EXPECT_EQ(ObjectLayer::get_impl_ref_count(impl), 1u * ObjectLayer::kImplRCScale);
+}
+
+static void render_curve_test_path(BLImage& dst, const BLPath& path, const BLRect& clip, uint32_t thread_count, float tolerance) noexcept {
+  EXPECT_OK(dst.create(64, 64, BL_FORMAT_PRGB32));
+  BLContextCreateInfo options{};
+  options.thread_count = thread_count;
+
+  BLContext ctx;
+  EXPECT_OK(ctx.begin(dst, options));
+  EXPECT_OK(ctx.clear_all());
+  EXPECT_OK(ctx.clip_to_rect(clip));
+  EXPECT_OK(ctx.set_flatten_tolerance(tolerance));
+  EXPECT_OK(ctx.fill_path(path, BLRgba32(0xFFFFFFFFu)));
+  EXPECT_OK(ctx.end());
+}
+
+TEST_CASE(core_context_fill_curves_with_x_extrema) {
+  BLPath curves[3];
+  EXPECT_OK(curves[0].move_to(20.0, 8.0));
+  EXPECT_OK(curves[0].quad_to(60.0, 32.0, 20.0, 56.0));
+  EXPECT_OK(curves[0].close());
+  EXPECT_OK(curves[1].move_to(20.0, 8.0));
+  EXPECT_OK(curves[1].cubic_to(60.0, 24.0, 60.0, 40.0, 20.0, 56.0));
+  EXPECT_OK(curves[1].close());
+  EXPECT_OK(curves[2].move_to(50.0, 8.0));
+  EXPECT_OK(curves[2].cubic_to(50.0, 32.0, 36.0, 56.0, 20.0, 56.0));
+  EXPECT_OK(curves[2].close());
+
+  const BLRect clips[] = {BLRect(0, 0, 64, 64), BLRect(0, 0, 37, 64)};
+  for (size_t i = 0; i < BL_ARRAY_SIZE(curves); i++) {
+    BLPath reversed;
+    EXPECT_OK(reversed.add_reversed_path(curves[i]));
+    const BLPath* directions[] = {&curves[i], &reversed};
+
+    for (const BLPath* path : directions) {
+      for (const BLRect& clip : clips) {
+        BLImage image;
+        render_curve_test_path(image, *path, clip, 0, 0.2f);
+        BLImageData data;
+        EXPECT_OK(image.get_data(&data));
+        const uint8_t* scanline = static_cast<const uint8_t*>(data.pixel_data) + 32 * data.stride;
+        const uint32_t* pixels = reinterpret_cast<const uint32_t*>(scanline);
+
+        EXPECT_EQ(pixels[17], 0u);
+        EXPECT_EQ(pixels[54], 0u);
+        if (i < 2) {
+          // Both curves turn to the right of their endpoints at x=20. The cubic reaches x=50.
+          EXPECT_EQ(pixels[34], 0xFFFFFFFFu);
+          EXPECT_EQ(pixels[45], i == 1 && clip.w > 45.0 ? 0xFFFFFFFFu : 0u);
+        }
+        else {
+          EXPECT_EQ(pixels[36], 0xFFFFFFFFu);
+          EXPECT_EQ(pixels[40], clip.w > 40.0 ? 0xFFFFFFFFu : 0u);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE(core_context_fill_conic_extreme_weights) {
+  const BLPoint start(8.0, 52.0);
+  const BLPoint control(31.0, 5.0);
+  const BLPoint end(57.0, 48.0);
+  const BLPoint tail(62.0, 60.0);
+
+  BLPath polyline;
+  EXPECT_OK(polyline.move_to(start));
+  EXPECT_OK(polyline.line_to(control));
+  EXPECT_OK(polyline.line_to(end));
+  EXPECT_OK(polyline.line_to(tail));
+  EXPECT_OK(polyline.close());
+
+  const double weights[] = {Math::nan<double>(), Math::inf<double>(), -Math::inf<double>(), -1.0, 1e20, axl::max_value<double>()};
+  const uint32_t thread_counts[] = {0, 2};
+  const BLRect clips[] = {BLRect(0, 0, 64, 64), BLRect(15, 11, 34, 41)};
+
+  for (uint32_t thread_count : thread_counts) {
+    for (const BLRect& clip : clips) {
+      BLImage expected;
+      render_curve_test_path(expected, polyline, clip, thread_count, 0.25f);
+
+      for (double weight : weights) {
+        BLPath conic;
+        EXPECT_OK(conic.move_to(start));
+        EXPECT_OK(conic.conic_to(control, end, weight));
+        EXPECT_OK(conic.line_to(tail));
+        EXPECT_OK(conic.close());
+
+        BLImage actual;
+        render_curve_test_path(actual, conic, clip, thread_count, 0.25f);
+        EXPECT_TRUE(actual.equals(expected))
+          .message("weight=%g, thread_count=%u, clip=(%g, %g, %g, %g)", weight, thread_count, clip.x, clip.y, clip.w, clip.h);
+      }
+    }
+  }
+}
+
+static void add_reference_conic_quads(BLPath& path, Geometry::ConicRef curve, uint32_t depth) noexcept {
+  if (depth == 0) {
+    EXPECT_OK(path.quad_to(curve[1], curve[2]));
+    return;
+  }
+
+  Geometry::Conic<BLPoint> left, right;
+  Geometry::conic_split(curve, Geometry::conic_out(left), Geometry::conic_out(right));
+  add_reference_conic_quads(path, Geometry::conic_ref(left), depth - 1);
+  add_reference_conic_quads(path, Geometry::conic_ref(right), depth - 1);
+}
+
+TEST_CASE(core_context_fill_conic_subdivision) {
+  const BLPoint curves[][3] = {
+    {{8.0, 52.0}, {31.0, 5.0}, {57.0, 48.0}},
+    {{8.0, 52.0}, {32.0, 5.0}, {56.0, 52.0}},
+    {{9.0, 9.0}, {43.0, 9.0}, {43.0, 51.0}},
+    {{43.0, 51.0}, {43.0, 9.0}, {9.0, 9.0}}
+  };
+  const BLRect clip(0, 0, 64, 64);
+  const struct {
+    double weight;
+    float tolerance;
+    uint32_t depth;
+  } cases[] = {
+    {1.0, 0.25f, 0},
+    {1.03125, 0.25f, 1},
+    // At depth five the first curve's estimated error still exceeds the tolerance, exercising the cap.
+    {2.0, 0.01f, 5}
+  };
+
+  for (size_t i = 0; i < BL_ARRAY_SIZE(curves); i++) {
+    const BLPoint* points = curves[i];
+    for (const auto& test : cases) {
+      BLPath conic;
+      EXPECT_OK(conic.move_to(points[0]));
+      EXPECT_OK(conic.conic_to(points[1], points[2], test.weight));
+      EXPECT_OK(conic.close());
+
+      BLPath quads;
+      EXPECT_OK(quads.move_to(points[0]));
+      add_reference_conic_quads(quads, Geometry::conic_ref(points, test.weight), test.depth);
+      EXPECT_OK(quads.close());
+
+      BLImage actual, expected;
+      render_curve_test_path(actual, conic, clip, 0, test.tolerance);
+      render_curve_test_path(expected, quads, clip, 0, test.tolerance);
+      EXPECT_TRUE(actual.equals(expected)).message(
+        "curve=%zu, weight=%g, tolerance=%g, expected_quads=%u", i, test.weight, double(test.tolerance), 1u << test.depth);
+    }
+  }
 }
 
 // NOTE: The purpose of these tests is to see whether the render call is clipped properly and that there is no out

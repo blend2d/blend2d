@@ -271,19 +271,12 @@ static BL_INLINE double quad_curvature_metric(QuadRef curve) noexcept {
   return cross(curve[2] - curve[1], curve[1] - curve[0]);
 }
 
-static BL_INLINE size_t quad_offset_cusp_ts(const QuadDerivativeCoefficients& dc, double d, double t_out[2], double t_min, double t_max) {
-  double bxa = cross(dc.b, dc.a);
-  double boa = dot(dc.b, dc.a);
-
-  if (bxa == 0.0) {
-    return 0;
-  }
-
-  double alen2 = magnitude_squared(dc.a);
-  double blen2 = magnitude_squared(dc.b);
-
+// Keep the root calculation out of line so sharing boa^2 with the rejection test cannot change FMA contraction.
+static BL_NOINLINE size_t quad_solve_offset_cusp_ts(
+  double alen2, double blen2, double boa, double radius_metric,
+  double t_out[2], double t_min, double t_max) noexcept {
   double fac = -1.0 / alen2;
-  double sqrt_ = Math::sqrt(boa * boa - alen2 * (blen2 - Math::cbrt((d * d) * (bxa * bxa))));
+  double sqrt_ = Math::sqrt(boa * boa - alen2 * (blen2 - Math::cbrt(radius_metric)));
 
   double t0 = fac * (boa + sqrt_);
   double t1 = fac * (boa - sqrt_);
@@ -295,6 +288,32 @@ static BL_INLINE size_t quad_offset_cusp_ts(const QuadDerivativeCoefficients& dc
   t_out[0] = t0;
   t_out[n] = t1;
   return n + size_t(t1 > t0 && t1 <= t_max);
+}
+
+static BL_INLINE size_t quad_offset_cusp_ts(const QuadDerivativeCoefficients& dc, double d, double t_out[2], double t_min, double t_max) {
+  double bxa = cross(dc.b, dc.a);
+  if (bxa == 0.0) {
+    return 0;
+  }
+
+  double boa = dot(dc.b, dc.a);
+  double alen2 = magnitude_squared(dc.a);
+  double blen2 = magnitude_squared(dc.b);
+  double boa_sq = boa * boa;
+  double radius_metric = (d * d) * (bxa * bxa);
+
+  // The discriminant increases with cbrt(radius_metric) and crosses zero at blen2 - boa_sq / alen2.
+  // Try half that value as an upper bound on the cube root. Require a margin in the cubed comparison
+  // and recheck the discriminant with the bound to account for rounding in the zero crossing.
+  double root_bound = (blen2 - boa_sq / alen2) * 0.5;
+  double bound_cubed = root_bound * root_bound * root_bound;
+  if (root_bound > 0.0 && radius_metric >= std::numeric_limits<double>::min() &&
+      Math::is_finite(bound_cubed) && bound_cubed > radius_metric * 2.0 &&
+      boa_sq < alen2 * (blen2 - root_bound)) {
+    return 0;
+  }
+
+  return quad_solve_offset_cusp_ts(alen2, blen2, boa, radius_metric, t_out, t_min, t_max);
 }
 
 static BL_INLINE size_t quad_offset_cusp_ts(QuadRef curve, double d, double t_out[2], double t_min, double t_max) {
@@ -947,6 +966,26 @@ static BL_INLINE void cubic_split_after(CubicRef curve, CubicRefMut b, double t)
   b.vtx[0] = lerp(lerp(p01, p12, t), b.vtx[1], t);
 }
 
+//! Tests a monotonic cubic with perpendicular, axis-aligned end tangents.
+//!
+//! The three control edges advance in the same quadrant and turn in the same direction. This keeps the
+//! interior derivative nonzero for a non-constant curve and its curvature of one sign.
+static BL_INLINE bool cubic_is_axis_aligned_corner(CubicRef curve) noexcept {
+  auto between = [](double x, double a, double b) noexcept {
+    return axl::bool_and(x >= bl_min(a, b), x <= bl_max(a, b));
+  };
+
+  if (curve[0].x == curve[1].x && curve[2].y == curve[3].y) {
+    return axl::bool_and(between(curve[1].y, curve[0].y, curve[3].y), between(curve[2].x, curve[0].x, curve[3].x));
+  }
+
+  if (curve[0].y == curve[1].y && curve[2].x == curve[3].x) {
+    return axl::bool_and(between(curve[1].x, curve[0].x, curve[3].x), between(curve[2].y, curve[0].y, curve[3].y));
+  }
+
+  return false;
+}
+
 enum class CubicSplitOptions : uint32_t {
   kExtremaX = 0x1,
   kExtremaY = 0x2,
@@ -954,6 +993,7 @@ enum class CubicSplitOptions : uint32_t {
   kCusp = 0x8,
 
   kExtremaXY = kExtremaX | kExtremaY,
+  kExtremaYInflectionsCusp = kExtremaY | kInflections | kCusp,
   kExtremaXYInflectionsCusp = kExtremaXY | kInflections | kCusp
 };
 BL_DEFINE_ENUM_FLAGS(CubicSplitOptions)
@@ -1448,15 +1488,15 @@ static BL_INLINE void conic_split(ConicRef curve, ConicRefMut a_out, ConicRefMut
   BLPoint p2 = curve[2];
   double w = curve.w;
 
-  // Projective control points at `t = 0.5` projected back to affine space (`z = (1 + w) / 2` for both).
-  double iw = 1.0 / (1.0 + w);
-  BLPoint wp1 = curve[1] * w;
+  // Normalize before multiplying so that a large weight cannot overflow a control coordinate.
+  double sum = 1.0 + w;
+  double endpoint_scale = 1.0 / sum;
+  BLPoint control = curve[1] * (w / sum);
+  BLPoint a_cp = p0 * endpoint_scale + control;
+  BLPoint b_cp = p2 * endpoint_scale + control;
+  BLPoint split = a_cp * 0.5 + b_cp * 0.5;
 
-  BLPoint a_cp = (p0 + wp1) * iw;       // Left control point.
-  BLPoint b_cp = (wp1 + p2) * iw;       // Right control point.
-  BLPoint split = (a_cp + b_cp) * 0.5;  // Shared split point (== `(p0 + 2*w*p1 + p2) / (2*(1 + w))`).
-
-  double sub_w = Math::sqrt((1.0 + w) * 0.5);
+  double sub_w = Math::sqrt(sum * 0.5);
 
   a_out.assign_curve(p0, a_cp, split, sub_w);
   b_out.assign_curve(split, b_cp, p2, sub_w);
@@ -1629,6 +1669,88 @@ static BL_INLINE BLResult approximate_conic_with_quads(ConicRef curve, double si
   // The remaining sub-conic is flat enough - emit it as a single quad (weight dropped).
   BLPoint quad[3] = { c0[0], c0[1], c0[2] };
   return callback(quad_ref(quad));
+}
+
+static constexpr uint32_t kMaxConicQuadDepth = 5;
+static constexpr size_t kMaxConicQuadCount = size_t(1) << kMaxConicQuadDepth;
+
+static BL_INLINE BLPoint* subdivide_conic_to_quads(ConicRef curve, uint32_t depth, BLPoint* out) noexcept {
+  BL_ASSERT(depth <= kMaxConicQuadDepth);
+
+  struct PendingConic {
+    Conic<BLPoint> curve;
+    uint32_t depth;
+  };
+
+  PendingConic stack[kMaxConicQuadDepth];
+  size_t stack_size = 0;
+  Conic<BLPoint> left;
+
+  for (;;) {
+    // Defer right halves so quads are emitted in parameter order.
+    while (depth != 0) {
+      PendingConic& right = stack[stack_size++];
+      right.depth = --depth;
+
+      // The split reads all input points before writing either half, so it can reuse their storage.
+      conic_split(curve, conic_out(left), conic_out(right.curve));
+      curve = conic_ref(left);
+    }
+
+    out[0] = curve[1];
+    out[1] = curve[2];
+    out += 2;
+
+    if (stack_size == 0) {
+      return out;
+    }
+
+    const PendingConic& right = stack[--stack_size];
+    curve = conic_ref(right.curve);
+    depth = right.depth;
+  }
+}
+
+//! Converts a positive, finite-weight conic to at most `kMaxConicQuadCount` quads.
+//! Returns zero when the two halves are close enough to the original control polygon to use its lines.
+static BL_INLINE size_t conic_to_quad_spline(ConicRef curve, double tolerance_sq, double line_tolerance_sq, BLPoint* out) noexcept {
+  double w = curve.w;
+
+  // Use twice the midpoint deviation from the quad with the same control points.
+  // Each halving reduces the estimated error by a factor of four.
+  double k = 0.5 * (bl_abs(w - 1.0) / (w + 1.0));
+  BLPoint control = curve[1] * k;
+  BLPoint error = (curve[0] * k - control) + (curve[2] * k - control);
+  double error_sq = magnitude_squared(error);
+
+  uint32_t depth = 0;
+  while (depth < kMaxConicQuadDepth && error_sq > tolerance_sq) {
+    error_sq *= 1.0 / 16.0;
+    depth++;
+  }
+
+  if (depth != 0 || w > 1.0) {
+    Conic<BLPoint> halves[2];
+    conic_split(curve, conic_out(halves[0]), conic_out(halves[1]));
+
+    // Both new controls approaching the old control means that the shared midpoint is close as well.
+    if (w > 1.0 && magnitude_squared(halves[0][1] - curve[1]) <= line_tolerance_sq &&
+                   magnitude_squared(halves[1][1] - curve[1]) <= line_tolerance_sq) {
+      return 0;
+    }
+
+    if (depth != 0) {
+      BL_NOUNROLL
+      for (const Conic<BLPoint>& half : halves) {
+        out = subdivide_conic_to_quads(conic_ref(half), depth - 1, out);
+      }
+      return size_t(1) << depth;
+    }
+  }
+
+  out[0] = curve[1];
+  out[1] = curve[2];
+  return 1;
 }
 
 // \}
