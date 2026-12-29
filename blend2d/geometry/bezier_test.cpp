@@ -168,6 +168,46 @@ TEST_CASE(geometry_quad_length_degenerate) {
   EXPECT_LE(bl_abs(quad_length(before) + quad_length(after) - 500.0 / 3.0), 1e-12);
 }
 
+TEST_CASE(geometry_cubic_split_between) {
+  constexpr double kEpsilon = 1e-10;
+
+  Cubic curve(BLPoint(3.0, 7.0), BLPoint(-40.0, 60.0), BLPoint(90.0, 35.0), BLPoint(12.0, 19.0));
+
+  static constexpr double ranges[][2] = {
+    {0.0, 1.0}, {0.0, 0.3}, {0.3, 1.0}, {0.25, 0.75}, {0.6, 0.6}, {0.9, 0.1}
+  };
+
+  for (const auto& range : ranges) {
+    double t0 = range[0];
+    double t1 = range[1];
+
+    Cubic<BLPoint> part(curve);
+    cubic_split_between(cubic_ref(curve), cubic_out(part), t0, t1);
+
+    // Every point of the part has to be the corresponding point of the curve.
+    for (uint32_t i = 0; i <= 16; i++) {
+      double t = double(i) / 16.0;
+      BLPoint actual = cubic_evaluate_precise(cubic_ref(part), t);
+      BLPoint expected = cubic_evaluate_precise(cubic_ref(curve), Math::lerp(t0, t1, t));
+      EXPECT_LE(length(actual, expected), kEpsilon);
+    }
+
+    // It must be possible to split a curve in place.
+    Cubic<BLPoint> in_place(curve);
+    cubic_split_between(cubic_ref(in_place), cubic_out(in_place), t0, t1);
+    for (size_t i = 0; i < 4; i++) {
+      EXPECT_EQ(in_place.vtx[i], part.vtx[i]);
+    }
+  }
+
+  // The whole curve must not change at all.
+  Cubic<BLPoint> whole(curve);
+  cubic_split_between(cubic_ref(curve), cubic_out(whole), 0.0, 1.0);
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_EQ(whole.vtx[i], curve.vtx[i]);
+  }
+}
+
 // Splitting a conic at `t = 0.5` replaces its weight `w` with `sqrt((1 + w) / 2)`, which is always
 // strictly closer to `1` than `w`. Repeated halving therefore drives a conic of any positive weight
 // towards a parabola (`w == 1`), regardless of whether it started as a hyperbola (`w > 1`) or an

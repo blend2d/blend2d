@@ -966,6 +966,27 @@ static BL_INLINE void cubic_split_after(CubicRef curve, CubicRefMut b, double t)
   b.vtx[0] = lerp(lerp(p01, p12, t), b.vtx[1], t);
 }
 
+static BL_INLINE void cubic_split_between(CubicRef curve, CubicRefMut out, double t0, double t1) noexcept {
+  BLPoint t0p01(lerp(curve.vtx[0], curve.vtx[1], t0));
+  BLPoint t0p12(lerp(curve.vtx[1], curve.vtx[2], t0));
+  BLPoint t0p23(lerp(curve.vtx[2], curve.vtx[3], t0));
+
+  BLPoint t1p01(lerp(curve.vtx[0], curve.vtx[1], t1));
+  BLPoint t1p12(lerp(curve.vtx[1], curve.vtx[2], t1));
+  BLPoint t1p23(lerp(curve.vtx[2], curve.vtx[3], t1));
+
+  BLPoint t0p012(lerp(t0p01, t0p12, t0));
+  BLPoint t0p123(lerp(t0p12, t0p23, t0));
+
+  BLPoint t1p012(lerp(t1p01, t1p12, t1));
+  BLPoint t1p123(lerp(t1p12, t1p23, t1));
+
+  out.vtx[0] = lerp(t0p012, t0p123, t0);
+  out.vtx[1] = lerp(t0p012, t0p123, t1);
+  out.vtx[2] = lerp(t1p012, t1p123, t0);
+  out.vtx[3] = lerp(t1p012, t1p123, t1);
+}
+
 //! Tests a monotonic cubic with perpendicular, axis-aligned end tangents.
 //!
 //! The three control edges advance in the same quadrant and turn in the same direction. This keeps the
