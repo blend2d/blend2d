@@ -3,13 +3,14 @@
 // See blend2d.h or LICENSE.md for license and copyright information
 // SPDX-License-Identifier: Zlib
 
-#ifndef BLEND2D_GRADIENT_H_INCLUDED
-#define BLEND2D_GRADIENT_H_INCLUDED
+#ifndef BLEND2D_CORE_GRADIENT_H_INCLUDED
+#define BLEND2D_CORE_GRADIENT_H_INCLUDED
 
 #include <blend2d/core/geometry.h>
 #include <blend2d/core/matrix.h>
-#include <blend2d/core/object.h>
+#include <blend2d/core/object_layer.h>
 #include <blend2d/core/rgba.h>
+#include <blend2d/core/span.h>
 
 //! \addtogroup bl_styling
 //! \{
@@ -32,23 +33,23 @@ BL_DEFINE_ENUM(BLGradientType) {
   BL_FORCE_ENUM_UINT32(BL_GRADIENT_TYPE)
 };
 
-//! Gradient data index.
+//! Index of a gradient parameter. Some indices have different meanings depending on the gradient type.
 BL_DEFINE_ENUM(BLGradientValue) {
-  //! x0 - start 'x' for a Linear gradient and `x` center for both Radial and Conic gradients.
+  //! The `x` coordinate of the start of a linear gradient or the center of a radial or conic gradient.
   BL_GRADIENT_VALUE_COMMON_X0 = 0,
-  //! y0 - start 'y' for a Linear gradient and `y` center for both Radial and Conic gradients.
+  //! The `y` coordinate of the start of a linear gradient or the center of a radial or conic gradient.
   BL_GRADIENT_VALUE_COMMON_Y0 = 1,
-  //! x1 - end 'x' for a Linear gradient and focal point `x` for a Radial gradient.
+  //! The `x` coordinate of the end of a linear gradient or the focal point of a radial gradient.
   BL_GRADIENT_VALUE_COMMON_X1 = 2,
-  //! y1 - end 'y' for a Linear/gradient and focal point `y` for a Radial gradient.
+  //! The `y` coordinate of the end of a linear gradient or the focal point of a radial gradient.
   BL_GRADIENT_VALUE_COMMON_Y1 = 3,
-  //! Radial gradient center radius.
+  //! Radius at the center of a radial gradient.
   BL_GRADIENT_VALUE_RADIAL_R0 = 4,
-  //! Radial gradient focal radius.
+  //! Radius at the focal point of a radial gradient.
   BL_GRADIENT_VALUE_RADIAL_R1 = 5,
-  //! Conic gradient angle.
+  //! Conic gradient starting angle in radians.
   BL_GRADIENT_VALUE_CONIC_ANGLE = 2,
-  //! Conic gradient angle.
+  //! Number of conic gradient cycles per full revolution.
   BL_GRADIENT_VALUE_CONIC_REPEAT = 3,
 
   //! Maximum value of `BLGradientValue`.
@@ -57,15 +58,30 @@ BL_DEFINE_ENUM(BLGradientValue) {
   BL_FORCE_ENUM_UINT32(BL_GRADIENT_VALUE)
 };
 
+//! Selects which gradient stops to remove at a given offset.
+BL_DEFINE_ENUM(BLGradientStopRemovePolicy) {
+  //! Removes the first stop at the offset. This is the default policy.
+  BL_GRADIENT_STOP_REMOVE_POLICY_FIRST = 0,
+  //! Removes the second stop at the offset. If there is only one matching stop, returns \ref BL_ERROR_NO_ENTRY.
+  BL_GRADIENT_STOP_REMOVE_POLICY_SECOND = 1,
+  //! Removes all stops at the offset.
+  BL_GRADIENT_STOP_REMOVE_POLICY_ALL = 2,
+
+  //! Maximum value of `BLGradientStopRemovePolicy`.
+  BL_GRADIENT_STOP_REMOVE_POLICY_MAX_VALUE = 2
+
+  BL_FORCE_ENUM_UINT32(BL_GRADIENT_STOP_REMOVE_POLICY)
+};
+
 //! Gradient rendering quality.
 BL_DEFINE_ENUM(BLGradientQuality) {
-  //! Nearest neighbor.
+  //! Uses nearest-neighbor sampling.
   BL_GRADIENT_QUALITY_NEAREST = 0,
 
-  //! Use smoothing, if available (currently never available).
+  //! Uses smoothing when if available (currently never available and internally bails to nearest-neighbor sampling).
   BL_GRADIENT_QUALITY_SMOOTH = 1,
 
-  //! The renderer will use an implementation-specific dithering algorithm to prevent banding.
+  //! Requests implementation-specific dithering to reduce banding. A8 render targets use nearest-neighbor sampling.
   BL_GRADIENT_QUALITY_DITHER = 2,
 
   //! Maximum value of `BLGradientQuality`.
@@ -79,9 +95,12 @@ BL_DEFINE_ENUM(BLGradientQuality) {
 //! \name BLGradient - Structs
 //! \{
 
-//! Defines an `offset` and `rgba` color that us used by \ref BLGradient to define a linear transition between colors.
+//! Defines a color and its offset along a \ref BLGradient. Stops at different offsets define a gradual color
+//! transition. Two stops can share an offset to create a sharp transition.
 struct BLGradientStop {
+  //! Position along the gradient in the range `[0, 1]`.
   double offset;
+  //! Color at the stop.
   BLRgba64 rgba;
 
 #ifdef __cplusplus
@@ -89,7 +108,7 @@ struct BLGradientStop {
   //! \{
 
   BL_INLINE_NODEBUG BLGradientStop() noexcept = default;
-  BL_INLINE_NODEBUG BLGradientStop(const BLGradientStop& other) noexcept = default;
+  BL_INLINE_CONSTEXPR BLGradientStop(const BLGradientStop& other) noexcept = default;
 
   BL_INLINE_NODEBUG BLGradientStop(double offset_value, const BLRgba32& rgba32_value) noexcept
     : offset(offset_value),
@@ -130,8 +149,10 @@ struct BLGradientStop {
   }
 
   BL_INLINE_NODEBUG bool equals(const BLGradientStop& other) const noexcept {
-    return BLInternal::bool_and(bl_equals(offset, other.offset),
-                                bl_equals(rgba  , other.rgba  ));
+    return bl::Internal::bool_and(
+      bl_equals(offset, other.offset),
+      bl_equals(rgba, other.rgba)
+    );
   }
 
   //! \}
@@ -208,9 +229,13 @@ struct BLRadialGradientValues {
 
 //! Conic gradient values packed into a structure.
 struct BLConicGradientValues {
+  //! The `x` coordinate of the center.
   double x0;
+  //! The `y` coordinate of the center.
   double y0;
+  //! Starting angle in radians.
   double angle;
+  //! Number of gradient cycles per full revolution.
   double repeat;
 
 #ifdef __cplusplus
@@ -221,6 +246,7 @@ struct BLConicGradientValues {
   BL_INLINE_NODEBUG BLConicGradientValues(const BLConicGradientValues& other) noexcept = default;
   BL_INLINE_NODEBUG BLConicGradientValues& operator=(const BLConicGradientValues& other) noexcept = default;
 
+  //! Sets the center, starting angle in radians, and cycles per revolution. `repeat_value` defaults to `1.0`.
   BL_INLINE_NODEBUG BLConicGradientValues(double x0_value, double y0_value, double angle_value, double repeat_value = 1.0) noexcept
     : x0(x0_value),
       y0(y0_value),
@@ -247,27 +273,14 @@ struct BLConicGradientValues {
 //! \name BLGradient - C API
 //! \{
 
-//! Gradient [C API].
-struct BLGradientCore BL_CLASS_INHERITS(BLObjectCore) {
-  BL_DEFINE_OBJECT_DETAIL
-  BL_DEFINE_OBJECT_DCAST(BLGradient)
-};
-
 //! \cond INTERNAL
 //! Gradient [C API Impl].
-struct BLGradientImpl BL_CLASS_INHERITS(BLObjectImpl) {
-  //! Gradient stop data.
-  BLGradientStop* stops;
-  //! Gradient stop count.
-  size_t size;
-  //! Stop capacity.
-  size_t capacity;
-
+struct BLGradientImpl {
   //! Gradient transformation matrix.
   BLMatrix2D transform;
 
   union {
-    //! Gradient values (coordinates, radius, angle).
+    //! Gradient parameters indexed by \ref BLGradientValue.
     double values[BL_GRADIENT_VALUE_MAX_VALUE + 1];
     //! Linear parameters.
     BLLinearGradientValues linear;
@@ -279,7 +292,16 @@ struct BLGradientImpl BL_CLASS_INHERITS(BLObjectImpl) {
 };
 //! \endcond
 
-BL_BEGIN_C_DECLS
+//! Gradient [C API].
+struct BLGradientCore BL_INHERITS_FROM(BLObjectCore) {
+  BL_DEFINE_OBJECT(BLGradient, bl::ObjectLayer::ObjectInfo<
+    BL_OBJECT_TYPE_GRADIENT,
+    bl::ObjectLayer::ObjectMode::kDyn,
+    bl::ObjectLayer::ObjectLayout::kNative32>
+  )
+};
+
+BL_EXTERN_C_BEGIN
 
 BL_API BLResult BL_CDECL bl_gradient_init(BLGradientCore* self) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_init_move(BLGradientCore* self, BLGradientCore* other) BL_NOEXCEPT_C;
@@ -307,7 +329,7 @@ BL_API BLResult BL_CDECL bl_gradient_assign_stops(BLGradientCore* self, const BL
 BL_API BLResult BL_CDECL bl_gradient_add_stop_rgba32(BLGradientCore* self, double offset, uint32_t argb32) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_add_stop_rgba64(BLGradientCore* self, double offset, uint64_t argb64) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_remove_stop(BLGradientCore* self, size_t index) BL_NOEXCEPT_C;
-BL_API BLResult BL_CDECL bl_gradient_remove_stop_by_offset(BLGradientCore* self, double offset, uint32_t all) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_gradient_remove_stop_by_offset(BLGradientCore* self, double offset, BLGradientStopRemovePolicy policy) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_remove_stops_by_index(BLGradientCore* self, size_t r_start, size_t r_end) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_remove_stops_by_offset(BLGradientCore* self, double offset_min, double offset_max) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_replace_stop_rgba32(BLGradientCore* self, size_t index, double offset, uint32_t rgba32) BL_NOEXCEPT_C;
@@ -315,10 +337,12 @@ BL_API BLResult BL_CDECL bl_gradient_replace_stop_rgba64(BLGradientCore* self, s
 BL_API size_t BL_CDECL bl_gradient_index_of_stop(const BLGradientCore* self, double offset) BL_NOEXCEPT_C BL_PURE;
 BL_API BLResult BL_CDECL bl_gradient_get_transform(const BLGradientCore* self, BLMatrix2D* transform_out) BL_NOEXCEPT_C;
 BL_API BLTransformType BL_CDECL bl_gradient_get_transform_type(const BLGradientCore* self) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_gradient_set_transform(BLGradientCore* self, const BLMatrix2D* transform) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_gradient_reset_transform(BLGradientCore* self) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_gradient_apply_transform_op(BLGradientCore* self, BLTransformOp op_type, const void* op_data) BL_NOEXCEPT_C;
 BL_API bool BL_CDECL bl_gradient_equals(const BLGradientCore* a, const BLGradientCore* b) BL_NOEXCEPT_C BL_PURE;
 
-BL_END_C_DECLS
+BL_EXTERN_C_END
 
 //! \}
 //! \}
@@ -331,40 +355,42 @@ BL_END_C_DECLS
 #ifdef __cplusplus
 
 //! Gradient [C++ API].
+//!
+//! Constructors that take gradient parameters leave the gradient in its default-constructed state if creation
+//! fails. Use \ref create() to obtain the result code.
 class BLGradient final : public BLGradientCore {
 public:
   //! \cond INTERNAL
 
-  //! Object info values of a default constructed BLGradient.
-  static inline constexpr uint32_t kDefaultSignature =
-    BLObjectInfo::pack_type_with_marker(BL_OBJECT_TYPE_GRADIENT) | BL_OBJECT_INFO_D_FLAG;
+  static constexpr uint8_t kDefaultMetaFlags = BLObjectDetail::kMetaFlagD;
 
-  [[nodiscard]]
-  BL_INLINE_NODEBUG BLGradientImpl* _impl() const noexcept { return static_cast<BLGradientImpl*>(_d.impl); }
+  using ExtendModeField    = bl::ObjectLayer::PayloadField<BLExtendMode   , 0x000Fu>; // 4 bits.
+  using TransformTypeField = bl::ObjectLayer::PayloadField<BLTransformType, 0x00F0u>; // 4 bits.
+  using GradientTypeField  = bl::ObjectLayer::PayloadField<BLGradientType , 0xF000u>; // 4 bits.
+
   //! \endcond
 
   //! \name Construction & Destruction
   //! \{
 
-  //! Creates a default constructed gradient.
+  //! Creates a default gradient.
   //!
-  //! A default constructed gradient has \ref BL_GRADIENT_TYPE_LINEAR type, all values set to zero, and has no color
-  //! stops.
+  //! The default gradient has type \ref BL_GRADIENT_TYPE_LINEAR, all parameter values set to zero, and no stops.
   BL_INLINE BLGradient() noexcept {
     bl_gradient_init(this);
 
     // Assume a default constructed BLGradient.
-    BL_ASSUME(_d.info.bits == kDefaultSignature);
+    BL_ASSUME(_d._sso_data[BLObjectDetail::kMetaByteIndex] == kDefaultMetaFlags);
   }
 
   //! Move constructor.
   //!
-  //! The `other` gradient is reset to its construction state after the move.
+  //! The `other` gradient is reset to its default-constructed state after the move.
   BL_INLINE BLGradient(BLGradient&& other) noexcept {
     bl_gradient_init_move(this, &other);
 
     // Assume a default initialized `other`.
-    BL_ASSUME(other._d.info.bits == kDefaultSignature);
+    BL_ASSUME(other._d._sso_data[BLObjectDetail::kMetaByteIndex] == kDefaultMetaFlags);
   }
 
   //! Copy constructor creates a weak copy of `other`.
@@ -413,7 +439,7 @@ public:
   }
 
   BL_INLINE ~BLGradient() noexcept {
-    if (BLInternal::object_needs_cleanup(_d.info.bits)) {
+    if (bl::ObjectLayer::requires_destroy(this)) {
       bl_gradient_destroy(this);
     }
   }
@@ -423,26 +449,24 @@ public:
   //! \name Overloaded Operators
   //! \{
 
-  //! Move assignment operator, does the same as `assign(other)`.
+  //! Move assignment operator. Equivalent to `assign(std::move(other))`.
   BL_INLINE BLGradient& operator=(BLGradient&& other) noexcept { bl_gradient_assign_move(this, &other); return *this; }
 
-  //! Copy assignment operator, does the same as `assign(other)`.
+  //! Copy assignment operator. Equivalent to `assign(other)`.
   BL_INLINE BLGradient& operator=(const BLGradient& other) noexcept { bl_gradient_assign_weak(this, &other); return *this; }
 
   //! Equality operator, performs the same operation as `equals(other)`.
-  [[nodiscard]]
-  BL_INLINE bool operator==(const BLGradient& other) const noexcept { return  bl_gradient_equals(this, &other); }
+  [[nodiscard]] BL_INLINE bool operator==(const BLGradient& other) const noexcept { return  bl_gradient_equals(this, &other); }
 
   //! Inequality operator, performs the same operation as `!equals(other)`.
-  [[nodiscard]]
-  BL_INLINE bool operator!=(const BLGradient& other) const noexcept { return !bl_gradient_equals(this, &other); }
+  [[nodiscard]] BL_INLINE bool operator!=(const BLGradient& other) const noexcept { return !bl_gradient_equals(this, &other); }
 
   //! \}
 
   //! \name Common Functionality
   //! \{
 
-  //! Resets the gradient to its construction state.
+  //! Resets the gradient to its default-constructed state.
   //!
   //! \note This operation always succeeds and returns \ref BL_SUCCESS. The return value is provided for convenience
   //! so `reset()` can be used in tail calls in case other functions need to return \ref BLResult.
@@ -452,7 +476,7 @@ public:
     // Reset operation always succeeds.
     BL_ASSUME(result == BL_SUCCESS);
     // Assume a default constructed BLGradient after reset.
-    BL_ASSUME(_d.info.bits == kDefaultSignature);
+    BL_ASSUME(_d._sso_data[BLObjectDetail::kMetaByteIndex] == kDefaultMetaFlags);
 
     return result;
   }
@@ -509,35 +533,41 @@ public:
   //! \{
 
   //! Returns the type of the gradient.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG BLGradientType type() const noexcept { return BLGradientType(_d.info.a_field()); }
+  [[nodiscard]] BL_INLINE_NODEBUG BLGradientType type() const noexcept {
+    return bl::ObjectLayer::get_payload_field<GradientTypeField>(this);
+  }
 
-  //! Sets the type of the gradient.
-  BL_INLINE BLResult set_type(BLGradientType type) noexcept { return bl_gradient_set_type(this, type); }
+  //! Returns the stored gradient extend mode (\ref BLExtendMode).
+  //!
+  //! Gradients accept the simple extend modes (pad, repeat, and reflect). Conic gradients use
+  //! \ref conic_repeat() to control repetition during rendering and ignore the stored extend mode.
+  [[nodiscard]] BL_INLINE_NODEBUG BLExtendMode extend_mode() const noexcept {
+    return bl::ObjectLayer::get_payload_field<ExtendModeField>(this);
+  }
 
-  //! Returns the gradient extend mode, see \ref BLExtendMode.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG BLExtendMode extend_mode() const noexcept { return BLExtendMode(_d.info.b_field()); }
+  //! Sets the gradient type to `type`.
+  BL_INLINE BLResult set_type(BLGradientType type) noexcept {
+    return bl_gradient_set_type(this, type);
+  }
 
-  //! Set the gradient extend mode, see \ref BLExtendMode.
-  BL_INLINE BLResult set_extend_mode(BLExtendMode extend_mode) noexcept { return bl_gradient_set_extend_mode(this, extend_mode); }
-  //! Resets the gradient extend mode to \ref BL_EXTEND_MODE_PAD.
-  BL_INLINE BLResult reset_extend_mode() noexcept { return bl_gradient_set_extend_mode(this, BL_EXTEND_MODE_PAD); }
+  //! Sets the stored extend mode. See \ref extend_mode() for how it affects rendering.
+  BL_INLINE BLResult set_extend_mode(BLExtendMode extend_mode) noexcept {
+    return bl_gradient_set_extend_mode(this, extend_mode);
+  }
 
-  [[nodiscard]]
-  BL_INLINE double value(size_t index) const noexcept {
+  //! Resets the extend mode of the gradient to \ref BL_EXTEND_MODE_PAD.
+  BL_INLINE BLResult reset_extend_mode() noexcept {
+    return bl::ObjectLayer::set_payload_field<ExtendModeField>(this, BL_EXTEND_MODE_PAD);
+  }
+
+  [[nodiscard]] BL_INLINE double value(size_t index) const noexcept {
     BL_ASSERT(index <= BL_GRADIENT_VALUE_MAX_VALUE);
     return _impl()->values[index];
   }
 
-  [[nodiscard]]
-  BL_INLINE_NODEBUG const BLLinearGradientValues& linear() const noexcept { return _impl()->linear; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG const BLRadialGradientValues& radial() const noexcept { return _impl()->radial; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG const BLConicGradientValues& conic() const noexcept { return _impl()->conic; }
+  [[nodiscard]] BL_INLINE_NODEBUG const BLLinearGradientValues& linear() const noexcept { return _impl()->linear; }
+  [[nodiscard]] BL_INLINE_NODEBUG const BLRadialGradientValues& radial() const noexcept { return _impl()->radial; }
+  [[nodiscard]] BL_INLINE_NODEBUG const BLConicGradientValues& conic() const noexcept { return _impl()->conic; }
 
   BL_INLINE BLResult set_value(size_t index, double value) noexcept { return bl_gradient_set_value(this, index, value); }
   BL_INLINE BLResult set_values(size_t index, const double* values, size_t n) noexcept { return bl_gradient_set_values(this, index, values, n); }
@@ -546,32 +576,15 @@ public:
   BL_INLINE BLResult set_values(const BLRadialGradientValues& values) noexcept { return set_values(0, (const double*)&values, sizeof(BLRadialGradientValues) / sizeof(double)); }
   BL_INLINE BLResult set_values(const BLConicGradientValues& values) noexcept { return set_values(0, (const double*)&values, sizeof(BLConicGradientValues) / sizeof(double)); }
 
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double x0() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_X0]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double y0() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_Y0]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double x1() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_X1]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double y1() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_Y1]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double r0() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_RADIAL_R0]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double r1() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_RADIAL_R1]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double angle() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_CONIC_ANGLE]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double conic_angle() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_CONIC_ANGLE]; }
-
-  [[nodiscard]]
-  BL_INLINE_NODEBUG double conic_repeat() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_CONIC_REPEAT]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double x0() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_X0]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double y0() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_Y0]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double x1() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_X1]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double y1() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_COMMON_Y1]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double r0() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_RADIAL_R0]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double r1() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_RADIAL_R1]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double angle() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_CONIC_ANGLE]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double conic_angle() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_CONIC_ANGLE]; }
+  [[nodiscard]] BL_INLINE_NODEBUG double conic_repeat() const noexcept { return _impl()->values[BL_GRADIENT_VALUE_CONIC_REPEAT]; }
 
   BL_INLINE BLResult set_x0(double value) noexcept { return set_value(BL_GRADIENT_VALUE_COMMON_X0, value); }
   BL_INLINE BLResult set_y0(double value) noexcept { return set_value(BL_GRADIENT_VALUE_COMMON_Y0, value); }
@@ -588,19 +601,12 @@ public:
   //! \name Gradient Stops
   //! \{
 
-  //! Tests whether the gradient is empty.
-  //!
-  //! Empty gradient is considered any gradient that has no stops.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG bool is_empty() const noexcept { return _impl()->size == 0; }
-
-  //! Returns the number of stops the gradient has.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG size_t size() const noexcept { return _impl()->size; }
-
-  //! Returns the gradient capacity [in stops].
-  [[nodiscard]]
-  BL_INLINE_NODEBUG size_t capacity() const noexcept { return _impl()->capacity; }
+  //! Tests whether the gradient has no color stops.
+  [[nodiscard]] BL_INLINE_NODEBUG bool is_empty() const noexcept { return bl::ObjectLayer::get_size(this) == 0u; }
+  //! Returns the number of gradient stops.
+  [[nodiscard]] BL_INLINE_NODEBUG size_t size() const noexcept { return bl::ObjectLayer::get_size(this); }
+  //! Returns the capacity of gradient stops.
+  [[nodiscard]] BL_INLINE_NODEBUG size_t capacity() const noexcept { return bl::ObjectLayer::get_capacity(this); }
 
   //! Reserves the capacity of gradient for at least `n` stops.
   BL_INLINE_NODEBUG BLResult reserve(size_t n) noexcept { return bl_gradient_reserve(this, n); }
@@ -608,34 +614,30 @@ public:
   BL_INLINE_NODEBUG BLResult shrink() noexcept { return bl_gradient_shrink(this); }
 
   //! Returns the gradient stop data.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG const BLGradientStop* stops() const noexcept { return _impl()->stops; }
+  [[nodiscard]] BL_INLINE_NODEBUG const BLGradientStop* stops_data() const noexcept { return bl::ObjectLayer::get_data<const BLGradientStop>(this); }
 
   //! Returns a gradient stop at `i`.
-  [[nodiscard]]
-  BL_INLINE const BLGradientStop& stop_at(size_t i) const noexcept {
+  [[nodiscard]] BL_INLINE const BLGradientStop& stop_at(size_t i) const noexcept {
     BL_ASSERT(i < size());
-    return _impl()->stops[i];
+    return stops()[i];
   }
 
-  //! Returns gradient stops and their count as \ref BLArrayView<BLGradientStop>.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG BLArrayView<BLGradientStop> stops_view() const noexcept { return BLArrayView<BLGradientStop>{_impl()->stops, _impl()->size}; }
+  //! Returns a non-owning view of gradient stops and their count as \ref BLSpan<const BLGradientStop>.
+  [[nodiscard]] BL_INLINE_NODEBUG BLSpan<const BLGradientStop> stops() const noexcept { return {stops_data(), size()}; }
 
   //! \}
 
   //! \name Content Manipulation
   //! \{
 
-  //! Move assignment of `other` gradient to this gradient.
+  //! Moves `other` into this gradient.
   //!
-  //! This function resets `other` to its initialization state.
+  //! When the gradients are distinct, this function resets `other` to its default-constructed state.
   BL_INLINE_NODEBUG BLResult assign(BLGradient&& other) noexcept { return bl_gradient_assign_move(this, &other); }
 
-  //! Copy assignment of `other` gradient to this gradient.
+  //! Assigns a weak copy of `other` to this gradient.
   //!
-  //! This function creates a weak copy of `other` gradient by increasing its reference count if `other` is reference
-  //! counted.
+  //! This function creates a weak copy of `other` gradient by increasing its reference count if `other` is reference counted.
   BL_INLINE_NODEBUG BLResult assign(const BLGradient& other) noexcept { return bl_gradient_assign_weak(this, &other); }
 
   //! Resets all stops of the gradient.
@@ -643,58 +645,82 @@ public:
   //! After the operation the gradient will have no color stops.
   BL_INLINE_NODEBUG BLResult reset_stops() noexcept { return bl_gradient_reset_stops(this); }
 
-  //! Assigns colors stops of the gradient to `stops` of size `n`.
+  //! Replaces the gradient's stops with `n` stops from `stops` in ascending offset order.
+  //!
+  //! If more than two supplied stops share an offset, keeps the first and last in input order. Pass `n == 0`
+  //! to clear all stops. Returns \ref BL_ERROR_INVALID_VALUE if any stop offset is outside `[0, 1]`.
   BL_INLINE_NODEBUG BLResult assign_stops(const BLGradientStop* stops, size_t n) noexcept { return bl_gradient_assign_stops(this, stops, n); }
 
-  //! Assigns colors stops of the gradient to `stops`.
-  BL_INLINE_NODEBUG BLResult assign_stops(BLArrayView<BLGradientStop> stops) noexcept { return bl_gradient_assign_stops(this, stops.data, stops.size); }
-
-  //! Adds a color stop described as a 32-bit color `rgba32` at the given `offset`.
+  //! Replaces the gradient's stops with the supplied span of stops.
   //!
-  //! \note The offset value must be in `[0, 1]` range.
+  //! \overload
+  BL_INLINE_NODEBUG BLResult assign_stops(BLSpanConvertible<const BLGradientStop> auto&& stops) noexcept { return bl_gradient_assign_stops(this, stops.data(), stops.size()); }
+
+  //! Adds a stop with the 32-bit color `rgba32` at `offset`.
+  //!
+  //! The offset must be in `[0, 1]`. If one stop already shares the offset, the new stop follows it. If two
+  //! stops already share the offset, the new stop replaces the second one.
   BL_INLINE_NODEBUG BLResult add_stop(double offset, const BLRgba32& rgba32) noexcept { return bl_gradient_add_stop_rgba32(this, offset, rgba32.value); }
 
-  //! Adds a color stop described as a 64-bit color `rgba64` at the given `offset`.
+  //! Adds a stop with the 64-bit color `rgba64` at `offset`.
   //!
-  //! \note The offset value must be in `[0, 1]` range.
+  //! \overload
   BL_INLINE_NODEBUG BLResult add_stop(double offset, const BLRgba64& rgba64) noexcept { return bl_gradient_add_stop_rgba64(this, offset, rgba64.value); }
 
-  //! Removes stop at the given `index`.
+  //! Adds a color stop described by `stop` to the gradient.
   //!
-  //! \note This function should be used together with `index_of_stop()`, which returns index to the stop array.
+  //! Equivalent to `add_stop(stop.offset, stop.rgba)`.
+  BL_INLINE_NODEBUG BLResult add_stop(const BLGradientStop& stop) noexcept { return bl_gradient_add_stop_rgba64(this, stop.offset, stop.rgba.value); }
+
+  //! Removes the stop at `index`.
+  //!
+  //! Returns \ref BL_SUCCESS on successful removal or \ref BL_ERROR_NO_ENTRY if `index` is out of range.
   BL_INLINE_NODEBUG BLResult remove_stop(size_t index) noexcept { return bl_gradient_remove_stop(this, index); }
 
-  //! Removes stop at the given `offset`, which should be in `[0, 1]` range.
+  //! Removes the stops selected by `policy` at `offset`.
   //!
-  //! The `all` parameter specifies whether all stops at the given offset should be removed as there are cases in
-  //! which two stops can occupy the same offset to create sharp transitions. If `all` is false and there is a sharp
-  //! transition only the first stop would be removed. If `all` is true both stops will be removed.
+  //! Up to two stops can share an offset to create a sharp transition. The default policy, \ref
+  //! BL_GRADIENT_STOP_REMOVE_POLICY_FIRST, removes the first matching stop. Use \ref BL_GRADIENT_STOP_REMOVE_POLICY_SECOND
+  //! to remove the second or \ref BL_GRADIENT_STOP_REMOVE_POLICY_ALL to remove every stop at that offset.
   //!
-  //! \note There are never 3 stops occupying the same `offset`.
-  BL_INLINE_NODEBUG BLResult remove_stop_by_offset(double offset, bool all = true) noexcept { return bl_gradient_remove_stop_by_offset(this, offset, all); }
+  //! Returns \ref BL_ERROR_NO_ENTRY if the policy selects no stops or \ref BL_ERROR_INVALID_VALUE if `offset` is outside `[0, 1]`.
+  BL_INLINE_NODEBUG BLResult remove_stop_by_offset(double offset, BLGradientStopRemovePolicy policy = BL_GRADIENT_STOP_REMOVE_POLICY_FIRST) noexcept {
+    return bl_gradient_remove_stop_by_offset(this, offset, policy);
+  }
 
-  //! Removes all stops in the given range, which describes indexes in the stop array.
+  //! Removes all stops with indices in the half-open range `[range.start, range.end)`.
+  //!
+  //! Caps `range.end` at `size()`. Returns \ref BL_ERROR_NO_ENTRY if the resulting range selects no stops.
   BL_INLINE_NODEBUG BLResult remove_stops(BLRange range) noexcept { return bl_gradient_remove_stops_by_index(this, range.start, range.end); }
 
-  //! Removes all stops in the given interval `[offset_min, offset_max]`, which specifies stop offsets, which are
-  //! between [0, 1].
+  //! Removes all stops with offsets in the inclusive interval `[offset_min, offset_max]`. The endpoints may
+  //! lie outside `[0, 1]`.
+  //!
+  //! Returns \ref BL_ERROR_NO_ENTRY if the interval selects no stops or \ref BL_ERROR_INVALID_VALUE if
+  //! `offset_max < offset_min`.
   BL_INLINE_NODEBUG BLResult remove_stops_by_offset(double offset_min, double offset_max) noexcept { return bl_gradient_remove_stops_by_offset(this, offset_min, offset_max); }
 
-  //! Replaces stop at the given `index` with a new color stop described by `offset` and `rgba32`.
+  //! Replaces the stop at `index` with a stop defined by `offset` and the 32-bit color `rgba32`.
   //!
-  //! The operation leads to the same result as `remove_stop(index)` followed by `add_stop(offset, rgba32)`.
+  //! If `offset` matches the existing stop, updates its color in place, preserving the order of stops at that
+  //! offset. Otherwise, removes the old stop and adds the replacement using \ref add_stop().
+  //!
+  //! Returns \ref BL_ERROR_NO_ENTRY if `index` is out of range, or \ref BL_ERROR_INVALID_VALUE if `offset`
+  //! is outside `[0, 1]`. On error, preserves the original gradient.
   BL_INLINE_NODEBUG BLResult replace_stop(size_t index, double offset, const BLRgba32& rgba32) noexcept { return bl_gradient_replace_stop_rgba32(this, index, offset, rgba32.value); }
 
-  //! Replaces stop at the given `index` with a new color stop described by `offset` and `rgba64`.
+  //! Replaces the stop at `index` with a stop defined by `offset` and the 64-bit color `rgba64`.
   //!
-  //! The operation leads to the same result as `remove_stop(index)` followed by `add_stop(offset, rgba64)`.
+  //! \overload
   BL_INLINE_NODEBUG BLResult replace_stop(size_t index, double offset, const BLRgba64& rgba64) noexcept { return bl_gradient_replace_stop_rgba64(this, index, offset, rgba64.value); }
 
-  //! Returns the index of a color stop in stops[] array of the given `offset`.
+  //! Replaces the stop at `index` with `stop`.
   //!
-  //! \note If there is no such offset, `SIZE_MAX` is returned.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG size_t index_of_stop(double offset) const noexcept { return bl_gradient_index_of_stop(this, offset) ;}
+  //! \overload
+  BL_INLINE_NODEBUG BLResult replace_stop(size_t index, const BLGradientStop& stop) noexcept { return bl_gradient_replace_stop_rgba64(this, index, stop.offset, stop.rgba.value); }
+
+  //! Returns the index of the first stop at `offset`, or `SIZE_MAX` if no stop matches.
+  [[nodiscard]] BL_INLINE_NODEBUG size_t index_of_stop(double offset) const noexcept { return bl_gradient_index_of_stop(this, offset) ;}
 
   //! \}
 
@@ -704,25 +730,27 @@ public:
   //! Tests whether the gradient equals `other`.
   //!
   //! \note The equality check returns true if both gradients are the same value-wise.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG bool equals(const BLGradient& other) const noexcept { return bl_gradient_equals(this, &other); }
+  [[nodiscard]] BL_INLINE_NODEBUG bool equals(const BLGradient& other) const noexcept { return bl_gradient_equals(this, &other); }
 
   //! \}
 
   //! \name Transformations
   //! \{
 
-  //! Returns the transformation matrix applied to the gradient.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG const BLMatrix2D& transform() const noexcept { return _impl()->transform; }
+  //! Tests whether the gradient has a non-identity transformation matrix.
+  [[nodiscard]] BL_INLINE_NODEBUG bool has_transform() const noexcept {
+    return bl::ObjectLayer::get_payload_field<TransformTypeField>(this) != BL_TRANSFORM_TYPE_IDENTITY;
+  }
 
   //! Returns the type of the transformation matrix returned by `transform()`.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG BLTransformType transform_type() const noexcept { return BLTransformType(_d.info.c_field()); }
+  [[nodiscard]] BL_INLINE_NODEBUG BLTransformType transform_type() const noexcept {
+    return bl::ObjectLayer::get_payload_field<TransformTypeField>(this);
+  }
 
-  //! Tests whether the gradient has a non-identity transformation matrix.
-  [[nodiscard]]
-  BL_INLINE_NODEBUG bool has_transform() const noexcept { return transform_type() != BL_TRANSFORM_TYPE_IDENTITY; }
+  //! Returns the transformation matrix applied to the gradient.
+  [[nodiscard]] BL_INLINE_NODEBUG const BLMatrix2D& transform() const noexcept {
+    return _impl()->transform;
+  }
 
   //! Applies a matrix operation to the current transformation matrix (internal).
   BL_INLINE_NODEBUG BLResult _apply_transform_op(BLTransformOp op_type, const void* op_data) noexcept {
@@ -738,8 +766,8 @@ public:
   }
   //! \endcond
 
-  BL_INLINE_NODEBUG BLResult set_transform(const BLMatrix2D& transform) noexcept { return _apply_transform_op(BL_TRANSFORM_OP_ASSIGN, &transform); }
-  BL_INLINE_NODEBUG BLResult reset_transform() noexcept { return _apply_transform_op(BL_TRANSFORM_OP_RESET, nullptr); }
+  BL_INLINE_NODEBUG BLResult set_transform(const BLMatrix2D& transform) noexcept { return bl_gradient_set_transform(this, &transform); }
+  BL_INLINE_NODEBUG BLResult reset_transform() noexcept { return bl_gradient_reset_transform(this); }
 
   BL_INLINE_NODEBUG BLResult translate(double x, double y) noexcept { return _apply_transform_op_v(BL_TRANSFORM_OP_TRANSLATE, x, y); }
   BL_INLINE_NODEBUG BLResult translate(const BLPointI& p) noexcept { return _apply_transform_op_v(BL_TRANSFORM_OP_TRANSLATE, p.x, p.y); }
@@ -779,4 +807,4 @@ public:
 
 //! \}
 
-#endif // BLEND2D_GRADIENT_H_INCLUDED
+#endif // BLEND2D_CORE_GRADIENT_H_INCLUDED

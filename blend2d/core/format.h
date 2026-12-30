@@ -3,8 +3,8 @@
 // See blend2d.h or LICENSE.md for license and copyright information
 // SPDX-License-Identifier: Zlib
 
-#ifndef BLEND2D_FORMAT_H_INCLUDED
-#define BLEND2D_FORMAT_H_INCLUDED
+#ifndef BLEND2D_CORE_FORMAT_H_INCLUDED
+#define BLEND2D_CORE_FORMAT_H_INCLUDED
 
 #include <blend2d/core/api.h>
 
@@ -25,15 +25,18 @@
 //! +---------------------+---------------------+-----------------------------+
 //! | BL_FORMAT_PRGB32    | CAIRO_FORMAT_ARGB32 | Format_ARGB32_Premultiplied |
 //! | BL_FORMAT_XRGB32    | CAIRO_FORMAT_RGB24  | Format_RGB32                |
-//! | BL_FORMAT_A8        | CAIRO_FORMAT_A8     | n/a                         |
+//! | BL_FORMAT_A8        | CAIRO_FORMAT_A8     | Format_Alpha8 (Qt 5.5+)     |
 //! +---------------------+---------------------+-----------------------------+
 //! ```
+//!
+//! Blend2D's `BL_FORMAT_XRGB32` and Cairo's `CAIRO_FORMAT_RGB24` leave the upper byte unused. Qt's
+//! `Format_RGB32` requires that byte to be `0xFF`.
 BL_DEFINE_ENUM(BLFormat) {
   //! None or invalid pixel format.
   BL_FORMAT_NONE = 0,
   //! 32-bit premultiplied ARGB pixel format (8-bit components).
   BL_FORMAT_PRGB32 = 1,
-  //! 32-bit (X)RGB pixel format (8-bit components, alpha ignored).
+  //! 32-bit pixel format with three 8-bit RGB components and eight unused upper bits.
   BL_FORMAT_XRGB32 = 2,
   //! 8-bit alpha-only pixel format.
   BL_FORMAT_A8 = 3,
@@ -50,32 +53,32 @@ BL_DEFINE_ENUM(BLFormatFlags) {
   BL_FORMAT_NO_FLAGS = 0u,
   //! Pixel format provides RGB components.
   BL_FORMAT_FLAG_RGB = 0x00000001u,
-  //! Pixel format provides only alpha component.
+  //! The pixel format provides an alpha component.
   BL_FORMAT_FLAG_ALPHA = 0x00000002u,
   //! A combination of `BL_FORMAT_FLAG_RGB | BL_FORMAT_FLAG_ALPHA`.
   BL_FORMAT_FLAG_RGBA = 0x00000003u,
-  //! Pixel format provides LUM component (and not RGB components).
+  //! The pixel format provides luminance, described by identical sizes and shifts for R, G, and B.
   BL_FORMAT_FLAG_LUM = 0x00000004u,
   //! A combination of `BL_FORMAT_FLAG_LUM | BL_FORMAT_FLAG_ALPHA`.
   BL_FORMAT_FLAG_LUMA = 0x00000006u,
-  //! Indexed pixel format the requires a palette (I/O only).
+  //! Indexed pixel format that requires a palette. `BLPixelConverter` supports it as a source format.
   BL_FORMAT_FLAG_INDEXED = 0x00000010u,
-  //! RGB components are premultiplied by alpha component.
+  //! RGB components are premultiplied by the alpha component.
   BL_FORMAT_FLAG_PREMULTIPLIED = 0x00000100u,
   //! Pixel format doesn't use native byte-order (I/O only).
   BL_FORMAT_FLAG_BYTE_SWAP = 0x00000200u,
 
-  // The following flags are only informative. They are part of `bl_format_info[]`, but don't have to be passed to
-  // `BLPixelConverter` as they will always be calculated automatically.
+  // `bl_format_info_sanitize()` computes `BL_FORMAT_FLAG_BYTE_ALIGNED` and `BL_FORMAT_FLAG_UNDEFINED_BITS`
+  // from the descriptor. Both flags are also available in `bl_format_info` for native formats.
 
-  //! Pixel components are byte aligned (all 8bpp).
+  //! For a non-indexed public format, each stored component occupies eight bits and starts on a byte boundary.
   BL_FORMAT_FLAG_BYTE_ALIGNED = 0x00010000u,
 
-  //! Pixel has some undefined bits that represent no information.
+  //! The pixel contains bits that carry no component data.
   //!
-  //! For example a 32-bit XRGB pixel has 8 undefined bits that are usually set to all ones so the format can be
-  //! interpreted as premultiplied RGB as well. There are other formats like 16_0555 where the bit has no information
-  //! and is usually set to zero. Blend2D doesn't rely on the content of such bits.
+  //! Setting the unused upper byte of XRGB32 to `0xFF` lets the pixel be interpreted as fully opaque
+  //! premultiplied ARGB. In an RGB555 pixel stored in 16 bits, the one unused bit is usually set to zero.
+  //! Blend2D treats these bits as padding in their original formats.
   BL_FORMAT_FLAG_UNDEFINED_BITS = 0x00020000u,
 
   //! Convenience flag that contains either zero or `BL_FORMAT_FLAG_BYTE_SWAP` depending on host byte order. Little
@@ -83,14 +86,22 @@ BL_DEFINE_ENUM(BLFormatFlags) {
   //!
   //! \note This is not a real flag that you can test, it's only provided for convenience to define little endian
   //! pixel formats.
-  BL_FORMAT_FLAG_LE = (BL_BYTE_ORDER == 1234) ? (uint32_t)0 : (uint32_t)BL_FORMAT_FLAG_BYTE_SWAP,
+#if !defined(BL_TARGET_BIG_ENDIAN)
+  BL_FORMAT_FLAG_LE = 0,
+#else
+  BL_FORMAT_FLAG_LE = BL_FORMAT_FLAG_BYTE_SWAP,
+#endif
 
   //! Convenience flag that contains either zero or `BL_FORMAT_FLAG_BYTE_SWAP` depending on host byte order. Big
   //! endian hosts have this flag set to zero and little endian hosts to `BL_FORMAT_FLAG_BYTE_SWAP`.
   //!
   //! \note This is not a real flag that you can test, it's only provided for convenience to define big endian
   //! pixel formats.
-  BL_FORMAT_FLAG_BE = (BL_BYTE_ORDER == 4321) ? (uint32_t)0 : (uint32_t)BL_FORMAT_FLAG_BYTE_SWAP
+#if !defined(BL_TARGET_BIG_ENDIAN)
+  BL_FORMAT_FLAG_BE = BL_FORMAT_FLAG_BYTE_SWAP
+#else
+  BL_FORMAT_FLAG_BE = 0
+#endif
 
   BL_FORCE_ENUM_UINT32(BL_FORMAT_FLAG)
 };
@@ -104,12 +115,12 @@ BL_DEFINE_ENUM(BLFormatFlags) {
 //! \name BLFormat - C API
 //! \{
 
-BL_BEGIN_C_DECLS
+BL_EXTERN_C_BEGIN
 
 BL_API BLResult BL_CDECL bl_format_info_query(BLFormatInfo* self, BLFormat format) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_format_info_sanitize(BLFormatInfo* self) BL_NOEXCEPT_C;
 
-BL_END_C_DECLS
+BL_EXTERN_C_END
 
 //! \}
 //! \}
@@ -120,15 +131,18 @@ BL_END_C_DECLS
 //! \name BLFormat - Structs
 //! \{
 
-//! Provides a detailed information about a pixel format. Use \ref bl_format_info array to get an information of Blend2D
-//! native pixel formats.
+//! Describes a pixel format. Use the \ref bl_format_info array to obtain the description of a native Blend2D format.
 struct BLFormatInfo {
+  //! Number of bits per pixel.
   uint32_t depth;
+  //! Flags that describe the pixel layout and component interpretation.
   BLFormatFlags flags;
 
   union {
     struct {
+      //! Component widths in bits, in R, G, B, A order. A zero width marks an absent component.
       uint8_t sizes[4];
+      //! Component offsets in bits from the least significant bit, in R, G, B, A order.
       uint8_t shifts[4];
     };
 
@@ -144,6 +158,7 @@ struct BLFormatInfo {
       uint8_t a_shift;
     };
 
+    //! Palette for indexed formats.
     BLRgba32* palette;
   };
 
@@ -181,20 +196,19 @@ struct BLFormatInfo {
   BL_INLINE_NODEBUG void add_flags(BLFormatFlags f) noexcept { flags = BLFormatFlags(flags | f); }
   BL_INLINE_NODEBUG void clear_flags(BLFormatFlags f) noexcept { flags = BLFormatFlags(flags & ~f); }
 
-  //! Query Blend2D `format` and copy it to this format info, see \ref BLFormat.
+  //! Copies the \ref bl_format_info entry for the given native `format`.
   //!
-  //! Copies data from \ref bl_format_info() to this \ref BLFormatInfo struct and returns \ref BL_SUCCESS if the
-  //! `format` was valid, otherwise the \ref BLFormatInfo is reset and \ref BL_ERROR_INVALID_VALUE is returned.
-  //!
-  //! \note The \ref BL_FORMAT_NONE is considered invalid format, thus if it's passed to `query()` the return
-  //! value would be \ref BL_ERROR_INVALID_VALUE.
+  //! Returns \ref BL_SUCCESS on success. An invalid format, including \ref BL_FORMAT_NONE, resets this
+  //! descriptor and returns \ref BL_ERROR_INVALID_VALUE.
   BL_INLINE_NODEBUG BLResult query(BLFormat format) noexcept { return bl_format_info_query(this, format); }
 
-  //! Sanitize this \ref BLFormatInfo.
+  //! Validates and normalizes this descriptor.
   //!
-  //! Sanitizer verifies whether the format is valid and updates the format information about flags to values that
-  //! Blend2D expects. For example format flags are properly examined and simplified if possible, byte-swap is
-  //! implicitly performed for formats where a single component matches one byte, etc...
+  //! Computes the byte alignment and undefined-bits flags. It clears \ref BL_FORMAT_FLAG_BYTE_SWAP for pixels
+  //! of eight bits or fewer. For wider pixels whose components each fit within a single byte, it can replace
+  //! the byte-swap flag with adjusted component shifts.
+  //!
+  //! Returns \ref BL_SUCCESS for a valid descriptor or \ref BL_ERROR_INVALID_VALUE on validation failure.
   BL_INLINE_NODEBUG BLResult sanitize() noexcept { return bl_format_info_sanitize(this); }
 #endif
 };
@@ -204,14 +218,14 @@ struct BLFormatInfo {
 //! \name BLFormat - Globals
 //! \{
 
-BL_BEGIN_C_DECLS
+BL_EXTERN_C_BEGIN
 
 //! Pixel format information of Blend2D native pixel formats, see \ref BLFormat.
 extern BL_API const BLFormatInfo bl_format_info[];
 
-BL_END_C_DECLS
+BL_EXTERN_C_END
 
 //! \}
 //! \}
 
-#endif // BLEND2D_FORMAT_H_INCLUDED
+#endif // BLEND2D_CORE_FORMAT_H_INCLUDED

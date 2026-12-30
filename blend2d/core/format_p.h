@@ -3,12 +3,12 @@
 // See blend2d.h or LICENSE.md for license and copyright information
 // SPDX-License-Identifier: Zlib
 
-#ifndef BLEND2D_FORMAT_P_H_INCLUDED
-#define BLEND2D_FORMAT_P_H_INCLUDED
+#ifndef BLEND2D_CORE_FORMAT_P_H_INCLUDED
+#define BLEND2D_CORE_FORMAT_P_H_INCLUDED
 
+#include <blend2d/axl/commons.h>
+#include <blend2d/axl/lookuptable_p.h>
 #include <blend2d/core/format.h>
-#include <blend2d/support/intops_p.h>
-#include <blend2d/support/lookuptable_p.h>
 
 //! \cond INTERNAL
 //! \addtogroup blend2d_internal
@@ -22,14 +22,14 @@ enum class FormatExt : uint32_t {
   kNone = BL_FORMAT_NONE,
   //! 32-bit premultiplied ARGB pixel format (8-bit components).
   kPRGB32 = BL_FORMAT_PRGB32,
-  //! 32-bit (X)RGB pixel format (8-bit components, alpha ignored).
+  //! 32-bit pixel format with three 8-bit RGB components and eight unused upper bits.
   kXRGB32 = BL_FORMAT_XRGB32,
   //! 8-bit alpha-only pixel format.
   kA8 = BL_FORMAT_A8,
 
   //! 32-bit (X)RGB pixel format, where X is always 0xFF, thus the pixel is compatible with `kXRGB32` and `kPRGB32`.
   kFRGB32 = BL_FORMAT_MAX_VALUE + 1u,
-  //! 32-bit (X)RGB pixel format where the pixel is always zero.
+  //! 32-bit premultiplied ARGB with pixels always equal to `0x00000000` (transparent black).
   kZERO32 = BL_FORMAT_MAX_VALUE + 2u,
 
   kPRGB64 = BL_FORMAT_MAX_VALUE + 3u,
@@ -39,7 +39,7 @@ enum class FormatExt : uint32_t {
   // Maximum value of `FormatExt`.
   kMaxValue = kZERO64,
 
-  // Maximum value of `FormatExt` that is a power of 2 minus 1, to make indexing of some tables easy.
+  // Inclusive upper bound reserved for format indices, so the table size is a power of two.
   kMaxReserved = 15
 };
 
@@ -47,7 +47,7 @@ static constexpr uint32_t kFormatExtCount = uint32_t(FormatExt::kMaxReserved) + 
 
 //! Pixel format flags that extend \ref BLFormatFlags, used internally.
 enum class FormatFlagsExt : uint32_t {
-  kNoFlags = BL_FORMAT_NO_FLAGS,
+  kNone = BL_FORMAT_NO_FLAGS,
   kRGB = BL_FORMAT_FLAG_RGB,
   kAlpha = BL_FORMAT_FLAG_ALPHA,
   kRGBA = BL_FORMAT_FLAG_RGBA,
@@ -65,6 +65,8 @@ enum class FormatFlagsExt : uint32_t {
   kZeroAlpha = 0x20000000u,
 
   kComponentFlags = kLUM | kRGB | kAlpha,
+
+  //! Input flags retained by `bl_format_info_sanitize()` before it computes byte alignment and undefined bits.
   kAllPublicFlags = kComponentFlags | kIndexed | kPremultiplied | kByteSwap
 };
 
@@ -98,7 +100,7 @@ static BL_INLINE_CONSTEXPR FormatFlagsExt make_flags_static(FormatExt format) no
          format == FormatExt::kZERO64 ? FormatFlagsExt::kRGBA          |
                                         FormatFlagsExt::kByteAligned   |
                                         FormatFlagsExt::kUndefinedBits |
-                                        FormatFlagsExt::kZeroAlpha     : FormatFlagsExt::kNoFlags;
+                                        FormatFlagsExt::kZeroAlpha     : FormatFlagsExt::kNone;
 }
 
 static BL_INLINE bool has_same_alpha_layout(const BLFormatInfo& a, const BLFormatInfo& b) noexcept {
@@ -118,9 +120,10 @@ static BL_INLINE bool has_same_rgba_layout(const BLFormatInfo& a, const BLFormat
          (a.sizes[3] == b.sizes[3]) & (a.shifts[3] == b.shifts[3]) ;
 }
 
-//! Converts absolute masks like `0x3F0` to mask sizes and shift shifts as used by `BLFormatInfo`. Only useful for
-//! pixel formats with absolute masks up to 64 bits (uint64_t input). Commonly used to convert pixel formats that
-//! use 32 or less bits.
+//! Converts absolute masks such as `0x3F0` to the component widths and shifts used by `BLFormatInfo`.
+//!
+//! Pass up to four masks in R, G, B, A order. Use zero for an absent component. Any unprovided entries are
+//! cleared. Each nonzero mask is a contiguous run of at most 32 bits within a pixel of up to 64 bits.
 template<typename T>
 static void assign_absolute_masks(BLFormatInfo& info, const T* masks, size_t n = 4) noexcept {
   using U = std::make_unsigned_t<T>;
@@ -134,9 +137,9 @@ static void assign_absolute_masks(BLFormatInfo& info, const T* masks, size_t n =
       continue;
     }
 
-    uint32_t shift = IntOps::ctz(m);
+    uint32_t shift = axl::ctz(m);
     m >>= shift;
-    uint32_t size = m >= 0xFFFFFFFFu ? uint32_t(32) : IntOps::ctz(~uint32_t(m));
+    uint32_t size = m >= 0xFFFFFFFFu ? uint32_t(32) : axl::ctz(~uint32_t(m));
 
     info.sizes[i] = uint8_t(size);
     info.shifts[i] = uint8_t(shift);
@@ -149,4 +152,4 @@ static void assign_absolute_masks(BLFormatInfo& info, const T* masks, size_t n =
 //! \}
 //! \endcond
 
-#endif // BLEND2D_FORMAT_P_H_INCLUDED
+#endif // BLEND2D_CORE_FORMAT_P_H_INCLUDED

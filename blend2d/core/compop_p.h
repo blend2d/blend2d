@@ -3,10 +3,10 @@
 // See blend2d.h or LICENSE.md for license and copyright information
 // SPDX-License-Identifier: Zlib
 
-#ifndef BLEND2D_COMPOP_P_H_INCLUDED
-#define BLEND2D_COMPOP_P_H_INCLUDED
+#ifndef BLEND2D_CORE_COMPOP_P_H_INCLUDED
+#define BLEND2D_CORE_COMPOP_P_H_INCLUDED
 
-#include <blend2d/core/api-internal_p.h>
+#include <blend2d/core/api_internal_p.h>
 #include <blend2d/core/context.h>
 
 //! \cond INTERNAL
@@ -47,6 +47,7 @@ enum class CompOpExt : uint32_t {
   kDifference  = BL_COMP_OP_DIFFERENCE,
   kExclusion   = BL_COMP_OP_EXCLUSION,
 
+  //! Inverts the A8 destination alpha. A variable mask interpolates between the original and inverted alpha.
   kAlphaInv    = BL_COMP_OP_MAX_VALUE + 1,
 
   kMaxValue    = kAlphaInv
@@ -54,15 +55,19 @@ enum class CompOpExt : uint32_t {
 
 static constexpr uint32_t kCompOpExtCount = uint32_t(CompOpExt::kMaxValue) + 1u;
 
-//! Composition operator flags that can be retrieved through CompOpInfo[] table.
+//! Flags for composition operators, available in `comp_op_info_table`.
+//!
+//! The coverage formulas use `D` for the destination pixel, `S` for the source pixel, `M` for normalized coverage
+//! in `[0, 1]`, and `Op` for the composition operator at full coverage.
 enum class CompOpFlags : uint32_t {
   kNone = 0,
 
-  //! TypeA operator - "D*(1-M) + Op(D, S)*M" == "Op(D, S * M)".
+  //! Applies coverage to the source before composition, `Op(D, S * M)`. Plus, for example, saturates the sum
+  //! after scaling the source (special case used by \ref CompOpExt::kPlus operator).
   kTypeA = 0x00000001u,
-  //! TypeB operator - "D*(1-M) + Op(D, S)*M" == "Op(D, S * M) + D * (1 - M)".
+  //! Adds the uncovered destination to the scaled-source result, `Op(D, S * M) + D * (1 - M)`.
   kTypeB = 0x00000002u,
-  //! TypeC operator - cannot be simplified.
+  //! Uses operator-specific coverage handling.
   kTypeC = 0x00000004u,
 
   //! Non-separable operator.
@@ -79,7 +84,7 @@ enum class CompOpFlags : uint32_t {
   kSc = 0x00000040u,
   //! Uses `Sa` (source alpha channel).
   kSa = 0x00000080u,
-  //! Uses both `Sc` and `Sa`,
+  //! Uses both `Sc` and `Sa`.
   kSc_Sa = 0x000000C0u,
 
   //! Destination is never changed (NOP).
@@ -95,21 +100,22 @@ enum class CompOpFlags : uint32_t {
 };
 BL_DEFINE_ENUM_FLAGS(CompOpFlags)
 
-//! Simplification of a composition operator that leads to SOLID fill instead.
+//! Selects a solid source override or an unconditional no-op during composition simplification.
 enum class CompOpSolidId : uint32_t {
   //! Source pixels are used.
   //!
   //! \note This value must be zero as it's usually combined with rendering context flags and then used for decision
   //! making about the whole command.
   kNone = 0,
-  //! Source pixels are always treated as transparent zero (all 0).
+  //! Overrides the source with transparent black (all components zero).
   kTransparent = 1,
-  //! Source pixels are always treated as opaque black (R|G|B=0 A=1).
+  //! Overrides the source with opaque black (RGB zero, alpha one).
   kOpaqueBlack = 2,
-  //! Source pixels are always treated as opaque white (R|G|B=1 A=1).
+  //! Overrides the source with opaque white (RGB and alpha one).
   kOpaqueWhite = 3,
 
-  //! Source pixels are always treated as transparent zero (all 0) and this composition operator is also a NOP.
+  //! Marks an operation simplified to `DstCopy`, so the renderer skips the draw.
+  //! The zero-valued entry in the solid override table is a placeholder for this case.
   kAlwaysNop = 4,
 
   kMaxValue = 4
@@ -120,4 +126,4 @@ enum class CompOpSolidId : uint32_t {
 //! \}
 //! \endcond
 
-#endif // BLEND2D_COMPOP_P_H_INCLUDED
+#endif // BLEND2D_CORE_COMPOP_P_H_INCLUDED

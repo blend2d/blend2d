@@ -3,8 +3,8 @@
 // See blend2d.h or LICENSE.md for license and copyright information
 // SPDX-License-Identifier: Zlib
 
-#ifndef BLEND2D_MATRIX_H_INCLUDED
-#define BLEND2D_MATRIX_H_INCLUDED
+#ifndef BLEND2D_CORE_MATRIX_H_INCLUDED
+#define BLEND2D_CORE_MATRIX_H_INCLUDED
 
 #include <blend2d/core/geometry.h>
 
@@ -14,7 +14,7 @@
 //! \name BLMatrix Constants
 //! \{
 
-//! Transformation matrix type that can be obtained by calling `BLMatrix2D::type()`.
+//! Transform classifications returned by \ref BLMatrix2D::type(). The diagrams show the coefficient patterns.
 //!
 //! ```
 //!  Identity  Transl.  Scale     Swap    Affine
@@ -25,11 +25,11 @@
 BL_DEFINE_ENUM(BLTransformType) {
   //! Identity matrix.
   BL_TRANSFORM_TYPE_IDENTITY = 0,
-  //! Has translation part (the rest is like identity).
+  //! Identity linear part with a nonzero translation.
   BL_TRANSFORM_TYPE_TRANSLATE = 1,
-  //! Has translation and scaling parts.
+  //! Axis-aligned scaling with optional translation. Both scale factors are nonzero and at least one differs from 1.
   BL_TRANSFORM_TYPE_SCALE = 2,
-  //! Has translation and scaling parts, however scaling swaps X/Y.
+  //! Exchanges the X and Y axes with nonzero scale factors and optional translation.
   BL_TRANSFORM_TYPE_SWAP = 3,
   //! Generic affine matrix.
   BL_TRANSFORM_TYPE_AFFINE = 4,
@@ -43,21 +43,25 @@ BL_DEFINE_ENUM(BLTransformType) {
 };
 
 //! Transformation matrix operation type.
+//!
+//! Blend2D uses row vectors. To compose the current matrix `A` with an operation matrix `B`, regular
+//! operations compute `B * A` and post operations compute `A * B`. Points therefore pass through `B`
+//! first for a regular operation and through `A` first for a post operation.
 BL_DEFINE_ENUM(BLTransformOp) {
-  //! Reset matrix to identity (argument ignored, should be nullptr).
+  //! Resets the matrix to identity. The operation data is ignored and can be null.
   BL_TRANSFORM_OP_RESET = 0,
-  //! Assign (copy) the other matrix.
+  //! Copies the supplied matrix.
   BL_TRANSFORM_OP_ASSIGN = 1,
 
   //! Translate the matrix by [x, y].
   BL_TRANSFORM_OP_TRANSLATE = 2,
   //! Scale the matrix by [x, y].
   BL_TRANSFORM_OP_SCALE = 3,
-  //! Skew the matrix by [x, y].
+  //! Skew the matrix by angles `[x, y]` in radians.
   BL_TRANSFORM_OP_SKEW = 4,
-  //! Rotate the matrix by the given angle about [0, 0].
+  //! Rotate the matrix by the given angle in radians about `[0, 0]`.
   BL_TRANSFORM_OP_ROTATE = 5,
-  //! Rotate the matrix by the given angle about [x, y].
+  //! Rotate the matrix by the given angle in radians about `[x, y]`.
   BL_TRANSFORM_OP_ROTATE_PT = 6,
   //! Transform this matrix by other \ref BLMatrix2D.
   BL_TRANSFORM_OP_TRANSFORM = 7,
@@ -66,11 +70,11 @@ BL_DEFINE_ENUM(BLTransformOp) {
   BL_TRANSFORM_OP_POST_TRANSLATE = 8,
   //! Post-scale the matrix by [x, y].
   BL_TRANSFORM_OP_POST_SCALE = 9,
-  //! Post-skew the matrix by [x, y].
+  //! Post-skew the matrix by angles `[x, y]` in radians.
   BL_TRANSFORM_OP_POST_SKEW = 10,
-  //! Post-rotate the matrix about [0, 0].
+  //! Post-rotate the matrix by the given angle in radians about `[0, 0]`.
   BL_TRANSFORM_OP_POST_ROTATE = 11,
-  //! Post-rotate the matrix about a reference BLPoint.
+  //! Post-rotate the matrix by the given angle in radians about `[x, y]`.
   BL_TRANSFORM_OP_POST_ROTATE_PT = 12,
   //! Post-transform this matrix by other \ref BLMatrix2D.
   BL_TRANSFORM_OP_POST_TRANSFORM = 13,
@@ -93,19 +97,36 @@ BL_DEFINE_ENUM(BLTransformOp) {
 //!
 //! \{
 
-BL_BEGIN_C_DECLS
+BL_EXTERN_C_BEGIN
 
 BL_API BLResult BL_CDECL bl_matrix2d_set_identity(BLMatrix2D* self) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_matrix2d_set_translation(BLMatrix2D* self, double x, double y) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_matrix2d_set_scaling(BLMatrix2D* self, double x, double y) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_matrix2d_set_skewing(BLMatrix2D* self, double x, double y) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_matrix2d_set_rotation(BLMatrix2D* self, double angle, double cx, double cy) BL_NOEXCEPT_C;
+
+//! Applies `op_type` to `self`. See \ref BLTransformOp for composition order.
+//!
+//! The layout of `op_data` depends on the operation.
+//!
+//! - Reset ignores the pointer, which can be null.
+//! - Assignment and composition read a \ref BLMatrix2D.
+//! - Translation, scaling, and skew read two `double` values in `[x, y]` order.
+//! - Rotation about the origin reads one `double` angle. Rotation about a pivot reads three `double` values
+//!   in `[angle, x, y]` order.
+//!
+//! Rotation and skew angles are in radians. The same layouts apply to the corresponding post operations.
 BL_API BLResult BL_CDECL bl_matrix2d_apply_op(BLMatrix2D* self, BLTransformOp op_type, const void* op_data) BL_NOEXCEPT_C;
+
 BL_API BLResult BL_CDECL bl_matrix2d_invert(BLMatrix2D* dst, const BLMatrix2D* src) BL_NOEXCEPT_C;
 BL_API BLTransformType BL_CDECL bl_matrix2d_get_type(const BLMatrix2D* self) BL_NOEXCEPT_C;
-BL_API BLResult BL_CDECL bl_matrix2d_map_pointd_array(const BLMatrix2D* self, BLPoint* dst, const BLPoint* src, size_t count) BL_NOEXCEPT_C;
 
-BL_END_C_DECLS
+//! Maps `count` points from `src` to `dst` using `self`. Pass finite coordinates and matrix coefficients for
+//! consistent mapping across dispatch paths. The ranges may be identical for an in-place transform. Otherwise
+//! they must be disjoint.
+BL_API BLResult BL_CDECL bl_matrix2d_map_point_d_array(const BLMatrix2D* self, BLPoint* dst, const BLPoint* src, size_t count) BL_NOEXCEPT_C;
+
+BL_EXTERN_C_END
 
 //! \}
 //! \}
@@ -113,16 +134,16 @@ BL_END_C_DECLS
 //! \addtogroup bl_geometry
 //! \{
 
-//! \name BLMatrix C/C++ API
+//! \name BLMatrix2D - C/C++ API
 //! \{
 
-//! 2D matrix represents an affine transformation matrix that can be used to transform geometry and images.
+//! Represents a 2D affine transformation of geometry and images.
 struct BLMatrix2D {
   // TODO: Remove the union, keep only m[] array.
   union {
-    //! Matrix values stored in array.
+    //! Matrix coefficients stored in an array.
     double m[6];
-    //! Matrix values that map `m` to named values that can be used directly.
+    //! Named aliases for the coefficients in `m`.
     struct {
       double m00;
       double m01;
@@ -137,10 +158,12 @@ struct BLMatrix2D {
   //! \name Construction & Destruction
   //! \{
 
-  //! Creates an uninitialized 2D matrix, you must initialize all members before use.
+  //! Default initialization of a local `BLMatrix2D m;` leaves its coefficients uninitialized.
+  //! Value initialization with `BLMatrix2D m{};` sets all coefficients to zero. Use \ref make_identity()
+  //! to create an identity matrix.
   BL_INLINE BLMatrix2D() noexcept = default;
 
-  //! Creates a new matrix initialized to a copy of `src` matrix.
+  //! Constructs a copy of `src`.
   BL_INLINE constexpr BLMatrix2D(const BLMatrix2D& src) noexcept = default;
 
   //! Creates a new matrix initialized to:
@@ -192,7 +215,7 @@ struct BLMatrix2D {
   [[nodiscard]]
   static BL_INLINE constexpr BLMatrix2D make_scaling(const BLPoint& p) noexcept { return BLMatrix2D(p.x, 0.0, 0.0, p.y, 0.0, 0.0); }
 
-  //! Creates a new matrix initialized to rotation.
+  //! Creates a rotation matrix using `angle` in radians.
   [[nodiscard]]
   static BL_INLINE BLMatrix2D make_rotation(double angle) noexcept {
     BLMatrix2D result;
@@ -216,7 +239,7 @@ struct BLMatrix2D {
     return result;
   }
 
-  //! Create a new skewing matrix.
+  //! Creates a skew matrix using angles `x` and `y` in radians.
   [[nodiscard]]
   static BL_INLINE BLMatrix2D make_skewing(double x, double y) noexcept {
     BLMatrix2D result;
@@ -254,7 +277,7 @@ struct BLMatrix2D {
           0.0, 0.0);
   }
 
-  //! Resets matrix to `other` (copy its content to this matrix).
+  //! Copies the coefficients from `other`.
   BL_INLINE void reset(const BLMatrix2D& other) noexcept {
     reset(other.m00, other.m01,
           other.m10, other.m11,
@@ -287,21 +310,21 @@ struct BLMatrix2D {
   //! Resets matrix to scaling.
   BL_INLINE void reset_to_scaling(const BLPoint& p) noexcept { reset_to_scaling(p.x, p.y); }
 
-  //! Resets matrix to skewing.
+  //! Sets the matrix to a skew with angles `x` and `y` in radians.
   BL_INLINE void reset_to_skewing(double x, double y) noexcept { bl_matrix2d_set_skewing(this, x, y); }
-  //! Resets matrix to skewing.
+  //! Sets the matrix to a skew with the angles in `p` in radians.
   BL_INLINE void reset_to_skewing(const BLPoint& p) noexcept { bl_matrix2d_set_skewing(this, p.x, p.y); }
 
   //! Resets matrix to rotation specified by `sin` and `cos` and optional translation `tx` and `ty`.
   BL_INLINE void reset_to_sin_cos(double sin, double cos, double tx = 0.0, double ty = 0.0) noexcept { reset(cos, sin, -sin, cos, tx, ty); }
-  //! Resets matrix to rotation specified by `sin` and `cos` and optional translation `t`.
+  //! Sets the rotation from `sin` and `cos` and applies translation `t`.
   BL_INLINE void reset_to_sin_cos(double sin, double cos, const BLPoint& t) noexcept { reset_to_sin_cos(sin, cos, t.x, t.y); }
 
-  //! Resets matrix to rotation.
+  //! Sets the matrix to a rotation by `angle` radians about the origin.
   BL_INLINE void reset_to_rotation(double angle) noexcept { bl_matrix2d_set_rotation(this, angle, 0.0, 0.0); }
-  //! Resets matrix to rotation around a point `[x, y]`.
+  //! Sets the matrix to a rotation by `angle` radians about `[x, y]`.
   BL_INLINE void reset_to_rotation(double angle, double x, double y) noexcept { bl_matrix2d_set_rotation(this, angle, x, y); }
-  //! Resets matrix to rotation around a point `p`.
+  //! Sets the matrix to a rotation by `angle` radians about `origin`.
   BL_INLINE void reset_to_rotation(double angle, const BLPoint& origin) noexcept { bl_matrix2d_set_rotation(this, angle, origin.x, origin.y); }
 
   //! \}
@@ -324,12 +347,11 @@ struct BLMatrix2D {
 
   [[nodiscard]]
   BL_INLINE bool equals(const BLMatrix2D& other) const noexcept {
-    return BLInternal::bool_and(bl_equals(m00, other.m00),
-                                bl_equals(m01, other.m01),
-                                bl_equals(m10, other.m10),
-                                bl_equals(m11, other.m11),
-                                bl_equals(m20, other.m20),
-                                bl_equals(m21, other.m21));
+    return bl::Internal::bool_and(
+      bl_equals(m00, other.m00), bl_equals(m01, other.m01),
+      bl_equals(m10, other.m10), bl_equals(m11, other.m11),
+      bl_equals(m20, other.m20), bl_equals(m21, other.m21)
+    );
   }
 
   //! \}
@@ -348,6 +370,9 @@ struct BLMatrix2D {
   //! \}
 
   //! \name Matrix Operations
+  //!
+  //! For the current matrix `A` and operation matrix `B`, regular operations compute `B * A` and post
+  //! operations compute `A * B`. Rotation and skew angles are in radians. See \ref BLTransformOp.
   //! \{
 
   BL_INLINE BLResult translate(double x, double y) noexcept {
@@ -434,13 +459,17 @@ struct BLMatrix2D {
 
   //! \}
 
-  //! \name Map Points and Primitives
+  //! \name Map Points and Vectors
   //! \{
 
+  //! Maps a point using the affine transform, including translation.
   BL_INLINE BLPoint map_point(double x, double y) const noexcept { return BLPoint(x * m00 + y * m10 + m20, x * m01 + y * m11 + m21); }
+  //! \overload
   BL_INLINE BLPoint map_point(const BLPoint& p) const noexcept { return map_point(p.x, p.y); }
 
+  //! Maps a vector using the linear part of the transform.
   BL_INLINE BLPoint map_vector(double x, double y) const noexcept { return BLPoint(x * m00 + y * m10, x * m01 + y * m11); }
+  //! \overload
   BL_INLINE BLPoint map_vector(const BLPoint& v) const noexcept { return map_vector(v.x, v.y); }
 
   //! \}
@@ -448,7 +477,7 @@ struct BLMatrix2D {
   //! \name Static Operations
   //! \{
 
-  //! Inverts `src` matrix and stores the result in `dst.
+  //! Inverts `src` matrix and stores the result in `dst`.
   //!
   //! \overload
   static BL_INLINE BLResult invert(BLMatrix2D& dst, const BLMatrix2D& src) noexcept { return bl_matrix2d_invert(&dst, &src); }
@@ -458,7 +487,6 @@ struct BLMatrix2D {
 };
 
 //! \}
-
 //! \}
 
-#endif // BLEND2D_MATRIX_H_INCLUDED
+#endif // BLEND2D_CORE_MATRIX_H_INCLUDED

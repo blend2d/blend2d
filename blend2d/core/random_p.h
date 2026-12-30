@@ -3,8 +3,8 @@
 // See blend2d.h or LICENSE.md for license and copyright information
 // SPDX-License-Identifier: Zlib
 
-#ifndef BLEND2D_RANDOM_P_H_INCLUDED
-#define BLEND2D_RANDOM_P_H_INCLUDED
+#ifndef BLEND2D_CORE_RANDOM_P_H_INCLUDED
+#define BLEND2D_CORE_RANDOM_P_H_INCLUDED
 
 #include <blend2d/core/random.h>
 #include <blend2d/simd/simd_p.h>
@@ -13,18 +13,17 @@
 //! \addtogroup blend2d_internal
 //! \{
 
-namespace bl {
-namespace RandomInternal {
+namespace bl::RandomDetail {
 
 //! \name Constants
 //! \{
 
-// Constants suggested as `23/18/5`.
+// Shift counts used by the PRNG state transition, constants suggested as `23/18/5`.
 static constexpr uint32_t kStep1Shift = 23;
 static constexpr uint32_t kStep2Shift = 18;
 static constexpr uint32_t kStep3Shift = 5;
 
-//! Number of bits needed to shift right to extract mantissa.
+//! Right-shift the 64-bit PRNG output to retain its high 52 bits for the binary64 fraction field.
 static constexpr uint32_t kMantissaShift = 64 - 52;
 
 //! \}
@@ -33,7 +32,7 @@ static constexpr uint32_t kMantissaShift = 64 - 52;
 //! \{
 
 static BL_INLINE void reset_seed(BLRandom* self, uint64_t seed) noexcept {
-  // The number is arbitrary, it means nothing.
+  // Use this nonzero fallback when SplitMix64 produces a zero state word.
   const uint64_t kZeroSeed = 0x1F0A2BE71D163FA0u;
 
   // Generate the state data by using splitmix64.
@@ -68,10 +67,8 @@ static BL_INLINE uint32_t next_uint32(BLRandom* self) noexcept {
 
 #if defined(BL_TARGET_OPT_SSE2)
 
-//! High-performance SIMD implementation. Better utilizes CPU in 32-bit mode and it's a better candidate for
-//! `bl_random_next_double()` in general on X86 as it returns a SIMD register, which is easier to convert to `double`
-//! than GP.
-static BL_INLINE SIMD::Vec2xU64 next_uint64AsI128(BLRandom* self) noexcept {
+//! Uses SSE2 for 64-bit arithmetic on 32-bit x86 and keeps the result in a SIMD register for `next_double()`.
+static BL_INLINE SIMD::Vec2xU64 next_uint64_as_v128(BLRandom* self) noexcept {
   using namespace SIMD;
 
   Vec2xU64 x = loada_64<Vec2xU64>(&self->data[0]);
@@ -92,7 +89,7 @@ static BL_INLINE double next_double(BLRandom* self) noexcept {
   using namespace SIMD;
 
   Vec2xU64 kExpMsk = make128_u64(0x3FF0000000000000u);
-  Vec2xU64 u = (next_uint64AsI128(self) >> Shift<kMantissaShift>{}) | kExpMsk;
+  Vec2xU64 u = (next_uint64_as_v128(self) >> Shift<kMantissaShift>{}) | kExpMsk;
   return cast_to_f64(u) - 1.0;
 }
 
@@ -101,17 +98,16 @@ static BL_INLINE double next_double(BLRandom* self) noexcept {
 static BL_INLINE double next_double(BLRandom* self) noexcept {
   uint64_t kExpMsk = 0x3FF0000000000000u;
   uint64_t u = (next_uint64(self) >> kMantissaShift) | kExpMsk;
-  return bl_bit_cast<double>(u) - 1.0;
+  return std::bit_cast<double>(u) - 1.0;
 }
 
 #endif
 
 //! \}
 
-} // {RandomInternal}
-} // {bl}
+} // {bl::RandomDetail}
 
 //! \}
 //! \endcond
 
-#endif // BLEND2D_RANDOM_P_H_INCLUDED
+#endif // BLEND2D_CORE_RANDOM_P_H_INCLUDED
