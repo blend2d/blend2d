@@ -1183,18 +1183,6 @@ if (BLEND2D_TEST)
     blend2d-testing/resources/shape_data.cpp
     blend2d-testing/resources/shape_data.h)
 
-  # This benchmark calls the internal edge builder used by the raster context.
-  if (BLEND2D_STATIC)
-    blend2d_add_target(bl_bench_edge_builder EXECUTABLE
-      SOURCES    blend2d-testing/commons/zero_lib.cpp
-                 blend2d-testing/bench/bl_bench_edge_builder.cpp
-      LIBRARIES  blend2d::blend2d
-      CFLAGS     ${BLEND2D_PRIVATE_CFLAGS}
-      CFLAGS_DBG ${BLEND2D_PRIVATE_CFLAGS_DBG}
-      CFLAGS_REL ${BLEND2D_PRIVATE_CFLAGS_REL}
-      INCLUDE_DIRS ${ASMJIT_INCLUDE_DIRS})
-  endif()
-
   # Blend2D C & C++ Samples
   # -----------------------
 
