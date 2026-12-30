@@ -1686,17 +1686,16 @@ TEST_CASE(core_path_join_path_open) {
 }
 
 TEST_CASE(core_path_join_reversed_path_empty) {
-  BLPath src;
   BLPath expected = BLPath::make_from_segments(MoveTo{0, 1}, LineTo{2, 3});
   BLPath dst;
 
   PathAppender appender;
-  EXPECT_OK(appender.join_reversed_path(src.view()));
+  EXPECT_OK(appender.join_reversed_path(BLPathView{}));
   EXPECT_OK(appender.begin_append(&dst, expected.byte_size() + MoveTo::kByteSize));
 
   appender.move_to(0, 1);
   appender.line_to(2, 3);
-  EXPECT_OK(appender.join_reversed_path(src.view()));
+  EXPECT_OK(appender.join_reversed_path(BLPathView{}));
   appender.done(&dst);
 
   EXPECT_TRUE(path_view_check_equality(dst.view(), expected.view(),
