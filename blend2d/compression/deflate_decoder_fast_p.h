@@ -17,7 +17,7 @@ namespace bl::Compression::Deflate::Fast {
 // Must be powers of 2 so we can divide easily from raw buffer lengths to calculate `safe_iters`.
 // We definitely want extra safety here and to actually be more strict than necessary.
 constexpr uint32_t kSrcBytesPerIter = 8u;
-constexpr uint32_t kDstBytesPerIter = 8u;
+constexpr uint32_t kDstBytesPerIter = 16u;
 
 constexpr uint32_t kDstCopyBytesPerIter = 16u;
 
@@ -32,12 +32,14 @@ constexpr uint32_t kDstMinScratch = kMaxMatchLen + kDstCopyBytesPerIter * 2u;
 constexpr uint32_t kSrcMinScratchShifted = (kSrcMinScratch + kSrcBytesPerIter - 1) >> kSrcBytesPerIterShift;
 constexpr uint32_t kDstMinScratchShifted = (kDstMinScratch + kDstBytesPerIter - 1) >> kDstBytesPerIterShift;
 
-constexpr uint32_t kMinimumFastIterationCount = 20;
-
-constexpr uint32_t kMinimumFastDstBuffer = kDstMinScratch + kDstBytesPerIter * kMinimumFastIterationCount;
-constexpr uint32_t kMinimumFastSrcBuffer = kSrcMinScratch + kSrcBytesPerIter * kMinimumFastIterationCount;
+constexpr uint32_t kMinimumFastIterCount = 4;
+constexpr uint32_t kMinimumFastDstBuffer = kDstMinScratch + kDstBytesPerIter * kMinimumFastIterCount;
+constexpr uint32_t kMinimumFastSrcBuffer = kSrcMinScratch + kSrcBytesPerIter * kMinimumFastIterCount;
 
 #if BL_TARGET_ARCH_BITS >= 64
+
+constexpr uint32_t kMinimumFusedTableInput = 2048u;
+constexpr uint32_t kMinimumFusedTableContinuationInput = 512u;
 
 DecoderFastResult BL_CDECL decode(
   Decoder* ctx,

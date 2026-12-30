@@ -12,14 +12,6 @@
 
 //! \cond INTERNAL
 
-// #define BL_COMPRESSION_STATISTICS
-
-#ifdef BL_COMPRESSION_STATISTICS
-  #define BL_DECODER_UPDATE_STATISTICS(...) __VA_ARGS__
-#else
-  #define BL_DECODER_UPDATE_STATISTICS(...)
-#endif
-
 namespace bl::Compression::Deflate {
 
 // Forward declarations.
@@ -56,7 +48,8 @@ enum class DecoderFlags : uint8_t {
   //! Huffman block is encountered immediately after the previous block. This idea comes originally from libdeflate.
   kStaticTableActive = 0x02u,
 
-  kOptimizedTableActive = 0x04u
+  //! The fused table builder has already been tried for the current Huffman tables.
+  kFusedTableChecked = 0x04u
 };
 
 BL_DEFINE_ENUM_FLAGS(DecoderFlags);
@@ -100,7 +93,11 @@ static constexpr uint32_t kDecoderPrecodeTableEntries = 128; // ./enough 19 7 7.
 // decreases performance. We choose values that work well in practice, making subtables rarely needed without making
 // the tables too large.
 static constexpr uint32_t kDecoderLitLenTableBits = 11;
-static constexpr uint32_t kDecoderLitLenTableEntries = 2342; // ./enough 288 11 15.
+static constexpr uint32_t kDecoderFusedTableBits = 12;
+static constexpr uint32_t kDecoderFusedTableEntries = 1u << kDecoderFusedTableBits;
+static constexpr uint32_t kDecoderLitLenTableEntries32 = 2342; // ./enough 288 11 15.
+static constexpr uint32_t kDecoderLitLenTableEntries64 =
+  kDecoderFusedTableEntries + (kDecoderLitLenTableEntries32 - (1u << kDecoderLitLenTableBits));
 
 // static constexpr uint32_t kDecoderOffsetTableBits = 8;
 // static constexpr uint32_t kDecoderOffsetTableEntries = 402;  // ./enough 32 8 15.
@@ -108,11 +105,11 @@ static constexpr uint32_t kDecoderLitLenTableEntries = 2342; // ./enough 288 11 
 static constexpr uint32_t kDecoderOffsetTableBits = 9;
 static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15.
 
-//! Decode entry is an entry in a deflate decode table, which represents either a static or dynamic Huffman table.
+//! A 32-bit entry in a static or dynamic Huffman decode table.
 //! The reason why to put the value into a struct is purely readability, to not confuse any other value with this
 //! entry.
 //!
-//! The following constants were designed in a way to maximize the performance of DecodeEntry processing. The
+//! The following constants were designed in a way to maximize the performance of DecodeEntry32 processing. The
 //! values were designed in a way that a fast literal is always checked first, so literals don't need any form
 //! of compatibility with other codes, just a quick check for identifying them. Then when the decoder doesn't
 //! match a literal, it should be able to unconditionally process a subtable - hence both length and end of block
@@ -124,7 +121,7 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!   - Single/Multi-Literal (Non-Subtable) Entry:
 //!      - Bits [31-28] -  4 bits - full bit-length of the first literal entry.
 //!      - Bits [27   ] -  1 bit  - literal flag (set).
-//!      - Bits [26   ] -  1 bit  - offset & length flag (unset).
+//!      - Bits [26   ] -  1 bit  - always zero.
 //!      - Bits [25   ] -  1 bit  - offset | length flag (unset).
 //!      - Bits [24   ] -  1 bit  - end of block flag (unset).
 //!      - Bits [23-08] - 16 bits - one or two literals (up to 2 bytes).
@@ -134,7 +131,7 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!   - Single Literal (Subtable) Entry:
 //!      - Bits [31-28] -  4 bits - full bit-length of the literal entry.
 //!      - Bits [27   ] -  1 bit  - literal flag (set).
-//!      - Bits [26   ] -  1 bit  - offset & length flag (unset).
+//!      - Bits [26   ] -  1 bit  - always zero.
 //!      - Bits [25   ] -  1 bit  - offset | length flag (unset).
 //!      - Bits [24   ] -  1 bit  - end of block flag (unset).
 //!      - Bits [23-16] -  8 bits - always zero.
@@ -145,7 +142,7 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!   - Length Entry:
 //!      - Bits [31-28] -  4 bits - base bit-length of the length entry (without extra bits).
 //!      - Bits [27   ] -  1 bit  - literal flag (unset).
-//!      - Bits [26   ] -  1 bit  - offset & length flag (unset).
+//!      - Bits [26   ] -  1 bit  - always zero.
 //!      - Bits [25   ] -  1 bit  - offset | length flag (set).
 //!      - Bits [24   ] -  1 bit  - end of block flag (unset).
 //!      - Bits [23   ] -  1 bit  - always zero.
@@ -156,7 +153,7 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!   - End of Block Entry:
 //!      - Bits [31-28] -  4 bits - base bit-length of the end-of-block entry (zero if top entry).
 //!      - Bits [27   ] -  1 bit  - literal flag (unset).
-//!      - Bits [26   ] -  1 bit  - offset & length flag (unset).
+//!      - Bits [26   ] -  1 bit  - always zero.
 //!      - Bits [25   ] -  1 bit  - offset | length flag (unset).
 //!      - Bits [24   ] -  1 bit  - end of block flag (set).
 //!      - Bits [23   ] -  1 bit  - zero if valid end-of-block, non-zero if this entry is invalid.
@@ -167,7 +164,7 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!   - Subtable Pointer:
 //!      - Bits [31-28] -  4 bits - base bit-length excluding the number of subtable index bits.
 //!      - Bits [27   ] -  1 bit  - literal flag (unset).
-//!      - Bits [26   ] -  1 bit  - offset & length flag (unset).
+//!      - Bits [26   ] -  1 bit  - always zero.
 //!      - Bits [25   ] -  1 bit  - offset | length flag (unset).
 //!      - Bits [24   ] -  1 bit  - end of block flag (unset).
 //!      - Bits [23   ] -  1 bits - always zero.
@@ -180,7 +177,7 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!   - Offset Entry:
 //!      - Bits [31-28] -  4 bits - base bit-length of the offset entry excluding extra bits.
 //!      - Bits [27   ] -  1 bit  - literal flag (unset).
-//!      - Bits [26   ] -  1 bit  - offset & length flag (unset).
+//!      - Bits [26   ] -  1 bit  - always zero.
 //!      - Bits [25   ] -  1 bit  - offset | length flag (set).
 //!      - Bits [24   ] -  1 bit  - end of block flag (unset).
 //!      - Bits [23   ] -  1 bits - always zero.
@@ -191,7 +188,7 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!   - Subtable pointer:
 //!      - Bits [31-28] -  4 bits - base bit-length excluding the number of subtable index bits.
 //!      - Bits [27   ] -  1 bit  - literal flag (unset).
-//!      - Bits [26   ] -  1 bit  - offset & length flag (unset).
+//!      - Bits [26   ] -  1 bit  - always zero.
 //!      - Bits [25   ] -  1 bit  - offset | length flag (unset).
 //!      - Bits [24   ] -  1 bit  - end of block flag (unset).
 //!      - Bits [23   ] -  1 bits - always zero.
@@ -207,10 +204,12 @@ static constexpr uint32_t kDecoderOffsetTableEntries = 594;  // ./enough 32 9 15
 //!      - Bits [23-16] -  8 bits - pre-code repeat.
 //!      - Bits [15-08] -  8 bits - pre-code value (only 5 bits used).
 //!      - Bits [07-00] -  8 bits - pre-code entry bit-length including extra length bits.
-struct DecodeEntry {
+struct DecodeEntry32 {
   uint32_t value;
 
-  //! Shifts and sizes of packed decode entry values.
+  static BL_INLINE_NODEBUG DecodeEntry32 from_value(uint32_t value) noexcept { return DecodeEntry32{value}; }
+
+  //! Shifts and sizes shared with ordinary DecodeEntry64 entries.
   enum Constants : uint32_t {
     // All Entries
     // -----------
@@ -227,7 +226,6 @@ struct DecodeEntry {
     kEndOfBlockInvalidFlag = 1u << 23,
     kEndOfBlockFlag        = 1u << 24,
     kOffOrLenFlag          = 1u << 25,
-    kOffAndLenFlag         = 1u << 26,
     kLiteralFlag           = 1u << 27,
 
     // Precode Entry
@@ -271,6 +269,91 @@ struct DecodeTable {
   }
 };
 
+struct DecodeEntry64 {
+  static constexpr uint32_t kShortCopyFlag = 0x80000000u;
+  static constexpr uint32_t kShortCopySize = 16u;
+  static constexpr uint32_t kLiteralDummyDistance = 32u;
+
+  // 'value' keeps the bit count in [5:0] and the literal count in [7:6].
+  // Literals keep their bytes in [23:8], and fused matches store their length in
+  // [16:8]. For short copies, [31:24] holds the output advance in bytes.
+  //
+  // 'distance' is zero for split matches, subtable links, and end-of-block entries.
+  // For literals and fused matches it holds the short-copy flag at bit 31, the
+  // distance base in [30:16], and an extra-bit count and position in [15:8] and
+  // [7:0]. The low half is an x86 BEXTR control. For literals, the extra-bit count
+  // is zero and the position byte holds the length of the first literal codeword.
+  uint32_t value;
+  uint32_t distance;
+
+  static BL_INLINE_NODEBUG DecodeEntry64 from_value(uint32_t value) noexcept {
+    if (value & DecodeEntry32::kLiteralFlag) {
+      uint32_t literal_count = (value >> DecodeEntry32::kLiteralCountOffset) & 3u;
+      return DecodeEntry64{
+        (value & 0xFFFFFFu) | (literal_count << 24),
+        kShortCopyFlag | (kLiteralDummyDistance << 16) | (value >> 28)
+      };
+    }
+
+    return DecodeEntry64{value, 0u};
+  }
+
+  static BL_INLINE_NODEBUG DecodeEntry64 make_match(
+    uint32_t bit_count, uint32_t length, uint32_t distance_base,
+    uint32_t distance_extra_shift, uint32_t distance_extra_count
+  ) noexcept {
+    DecodeEntry64 entry{
+      bit_count | (length << 8),
+      (distance_base << 16) | (distance_extra_count << 8) | distance_extra_shift
+    };
+
+    if (length <= kShortCopySize) {
+      entry.value |= length << 24;
+      entry.distance |= kShortCopyFlag;
+    }
+
+    return entry;
+  }
+
+  BL_INLINE_NODEBUG bool is_short_copy() const noexcept { return (distance & kShortCopyFlag) != 0u; }
+  BL_INLINE_NODEBUG bool is_short_copy_with_iter(int32_t safe_iter_count) const noexcept { return int32_t(distance & uint32_t(safe_iter_count)) < 0; }
+
+  BL_INLINE_NODEBUG uint32_t literal_count() const noexcept { return (value >> DecodeEntry32::kLiteralCountOffset) & 3u; }
+  BL_INLINE_NODEBUG uint32_t output_size() const noexcept { return value >> 24; }
+  BL_INLINE_NODEBUG uint32_t match_length() const noexcept { return (value >> 8) & 0x1FFu; }
+};
+
+#if BL_TARGET_ARCH_BITS >= 64
+using LitLenDecodeEntry = DecodeEntry64;
+static constexpr uint32_t kDecoderLitLenTableEntries = kDecoderLitLenTableEntries64;
+#else
+using LitLenDecodeEntry = DecodeEntry32;
+static constexpr uint32_t kDecoderLitLenTableEntries = kDecoderLitLenTableEntries32;
+#endif
+
+struct MatchCode {
+  uint32_t codeword;
+  uint16_t payload;
+  uint8_t base_length;
+  uint8_t full_length;
+};
+
+struct MatchCodeList {
+  // The number of codes bounds both the length alphabet and the distance alphabet.
+  MatchCode codes[kNumOffsetSymbols];
+  uint32_t count;
+
+  BL_INLINE_NODEBUG void append(uint32_t value, uint32_t codeword) noexcept {
+    if (value & DecodeEntry32::kOffOrLenFlag) {
+      BL_ASSERT(count < BL_ARRAY_SIZE(codes));
+      codes[count++] = MatchCode{
+        codeword, uint16_t(value >> DecodeEntry32::kPayloadOffset),
+        uint8_t(value >> DecodeEntry32::kBaseLengthOffset), uint8_t(value & 63u)
+      };
+    }
+  }
+};
+
 struct DecodeTables {
   // The arrays aren't all needed at the same time. 'precode_lens' and 'precode_decode_table' are unneeded after
   // 'lens' has been filled. Furthermore, 'lens' need not be retained after building the litlen and offset decode
@@ -280,24 +363,14 @@ struct DecodeTables {
     uint8_t precode_lens[kNumPrecodeSymbols];
     struct {
       uint8_t lens[kNumLitLenSymbols + kNumOffsetSymbols + kMaxLensOverrun];
-      DecodeTable<DecodeEntry, kDecoderPrecodeTableEntries> precode_decode_table;
+      DecodeTable<DecodeEntry32, kDecoderPrecodeTableEntries> precode_decode_table;
     };
     struct {
-      DecodeTable<DecodeEntry, kDecoderLitLenTableEntries> litlen_decode_table;
+      DecodeTable<LitLenDecodeEntry, kDecoderLitLenTableEntries> litlen_decode_table;
     };
   };
 
-  DecodeTable<DecodeEntry, kDecoderOffsetTableEntries> offset_decode_table;
-};
-
-//! Information of a decode table that the decoder can take advantage of.
-struct DecodeTableInfo {
-  //! The number of table bits (table size in bits) - if this value is 0 the table is invalid.
-  uint8_t table_bits;
-  //! Maximum codeword bit-length.
-  uint8_t max_code_len;
-  //! Mask of lengths of all symbols below 256 (used to build a multi-literal table metadata).
-  uint16_t literal_mask;
+  DecodeTable<DecodeEntry32, kDecoderOffsetTableEntries> offset_decode_table;
 };
 
 enum class DecoderFastStatus : uint32_t {
@@ -340,58 +413,20 @@ public:
   uint32_t _work_count {};                // Number of work items indexed by _work_index (meaning depends on state).
   uint64_t _processed_bytes {};           // Total number of processed input bytes.
 
-  DecodeTableInfo _precode_table_info {}; // Precode table information.
-  DecodeTableInfo _offset_table_info {};  // Offset table information.
-  DecodeTableInfo _litlen_table_info {};  // LitLen table information.
-  uint32_t _litlen_fast_table_bits {};    // Number of bits used by the fast table.
-
-#ifdef BL_COMPRESSION_STATISTICS
-  struct Statistics {
-    struct Stream {
-      uint64_t dynamic_block_count;
-      uint64_t static_block_count;
-    } stream;
-    struct Fast {
-      uint64_t num_restarts;
-      uint64_t num_iterations;
-      uint64_t quick_literal_entries;
-      uint64_t quick_literal_loops;
-      uint64_t match_entries;
-      uint64_t match_loops;
-      uint64_t match_bails_because_of_literal;
-      uint64_t match_bails_because_of_sub_offset;
-      uint64_t match_near;
-      uint64_t match_up_to_8;
-      uint64_t match_up_to_16;
-      uint64_t match_up_to_32;
-      uint64_t match_up_to_64;
-      uint64_t match_more_than_8;
-      uint64_t match_more_than_16;
-      uint64_t match_more_than_32;
-      uint64_t match_more_than_64;
-      uint64_t subtable_lookups;
-      uint64_t subtable_literal_entries;
-      uint64_t subtable_offset_entries;
-      uint64_t subtable_length_entries;
-    } fast;
-    struct Tail {
-      uint64_t num_restarts;
-      uint64_t num_iterations;
-      uint64_t quick_literal_entries;
-      uint64_t match_entries;
-      uint64_t subtable_lookups;
-      uint64_t subtable_literal_entries;
-      uint64_t subtable_offset_entries;
-      uint64_t subtable_length_entries;
-    } tail;
-  } statistics {};
-#endif // BL_COMPRESSION_STATISTICS
+  uint32_t _precode_table_bits {};
+  uint32_t _offset_table_bits {};
+  uint32_t _litlen_table_bits {};
 
 #if BL_TARGET_ARCH_BITS >= 64
   DecoderFastFunc _fast_decode_func {};
 #endif // BL_TARGET_ARCH_BITS
 
   DecodeTables tables;
+
+#if BL_TARGET_ARCH_BITS >= 64
+  MatchCodeList _length_codes;
+  MatchCodeList _distance_codes;
+#endif
 
   BLResult init(FormatType format, DecoderOptions options = DecoderOptions::kNone) noexcept;
   BLResult decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noexcept;

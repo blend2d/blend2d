@@ -35,36 +35,51 @@ BL_INLINE_NODEBUG uint32_t mask32(const T& n) noexcept { return uint32_t(_bzhi_u
 
 BL_INLINE_NODEBUG uint32_t extract_n(BLBitWord src, size_t n) noexcept { return uint32_t(_bzhi_u32(uint32_t(src), uint32_t(n))); }
 
-BL_INLINE_NODEBUG uint32_t extract_entry(BLBitWord src, DecodeEntry entry) noexcept { return uint32_t(_bzhi_u32(uint32_t(src), entry.value)); }
+BL_INLINE_NODEBUG uint32_t extract_entry(BLBitWord src, auto entry) noexcept { return uint32_t(_bzhi_u32(uint32_t(src), entry.value)); }
 #else
 template<typename T>
 BL_INLINE_NODEBUG uint32_t mask32(const T& n) noexcept { return (1u << n) - 1u; }
 
 BL_INLINE_NODEBUG uint32_t extract_n(BLBitWord src, size_t n) noexcept { return (uint32_t(src) & mask32(uint32_t(n))); }
 
-BL_INLINE_NODEBUG uint32_t extract_entry(BLBitWord src, DecodeEntry entry) noexcept { return uint32_t(src) & ((1u << (entry.value & uint32_t(axl::bit_size_of<BLBitWord> - 1))) - 1u); }
+BL_INLINE_NODEBUG uint32_t extract_entry(BLBitWord src, auto entry) noexcept { return uint32_t(src) & ((1u << (entry.value & uint32_t(axl::bit_size_of<BLBitWord> - 1))) - 1u); }
 #endif
 
-BL_INLINE_NODEBUG bool is_literal(DecodeEntry e) noexcept { return (e.value & DecodeEntry::kLiteralFlag) != 0u; }
-BL_INLINE_NODEBUG bool is_off_or_len(DecodeEntry e) noexcept { return (e.value & DecodeEntry::kOffOrLenFlag) != 0u; }
-BL_INLINE_NODEBUG bool is_off_and_len(DecodeEntry e) noexcept { return (e.value & DecodeEntry::kOffAndLenFlag) != 0u; }
-BL_INLINE_NODEBUG bool is_end_of_block(DecodeEntry e) noexcept { return (e.value & (DecodeEntry::kEndOfBlockFlag)) != 0u; }
-BL_INLINE_NODEBUG bool is_end_of_block_invalid(DecodeEntry e) noexcept { return (e.value & DecodeEntry::kEndOfBlockInvalidFlag) != 0u; }
+BL_INLINE_NODEBUG bool is_literal(DecodeEntry32 e) noexcept { return (e.value & DecodeEntry32::kLiteralFlag) != 0u; }
+BL_INLINE_NODEBUG bool is_literal(DecodeEntry64 e) noexcept { return e.literal_count() != 0u; }
+BL_INLINE_NODEBUG bool is_off_or_len(auto e) noexcept { return (e.value & DecodeEntry32::kOffOrLenFlag) != 0u; }
+BL_INLINE_NODEBUG bool is_end_of_block(auto e) noexcept { return (e.value & (DecodeEntry32::kEndOfBlockFlag)) != 0u; }
+BL_INLINE_NODEBUG bool is_end_of_block_invalid(auto e) noexcept { return (e.value & DecodeEntry32::kEndOfBlockInvalidFlag) != 0u; }
 
-// Extracts a field from DecodeEntry.
+// Extracts a field shared by regular table entries.
 template<uint32_t kOffset, uint32_t kNBits>
-BL_INLINE_NODEBUG uint32_t extract_field(DecodeEntry e) noexcept { return (e.value >> kOffset) & mask32(kNBits); }
+BL_INLINE_NODEBUG uint32_t extract_field(auto e) noexcept { return (e.value >> kOffset) & mask32(kNBits); }
 
-BL_INLINE_NODEBUG uint32_t base_length(DecodeEntry e) noexcept { return extract_field<DecodeEntry::kBaseLengthOffset, DecodeEntry::kBaseLengthNBits>(e); }
-BL_INLINE_NODEBUG uint32_t full_length(DecodeEntry e) noexcept { return extract_field<DecodeEntry::kFullLengthOffset, DecodeEntry::kFullLengthNBits>(e); }
+BL_INLINE_NODEBUG uint32_t base_length(auto e) noexcept { return extract_field<DecodeEntry32::kBaseLengthOffset, DecodeEntry32::kBaseLengthNBits>(e); }
+BL_INLINE_NODEBUG uint32_t full_length(DecodeEntry32 e) noexcept { return extract_field<DecodeEntry32::kFullLengthOffset, DecodeEntry32::kFullLengthNBits>(e); }
 
-BL_INLINE_NODEBUG uint32_t raw_payload(DecodeEntry e) noexcept { return (e.value >> DecodeEntry::kPayloadOffset) & 0xFFFFu; }
-BL_INLINE_NODEBUG uint32_t payload_field(DecodeEntry e) noexcept { return extract_field<DecodeEntry::kPayloadOffset, DecodeEntry::kPayloadNBits>(e); }
+BL_INLINE_NODEBUG uint32_t full_length(DecodeEntry64 e) noexcept { return e.value & 63u; }
 
-BL_INLINE_NODEBUG uint32_t precode_value(DecodeEntry e) noexcept { return extract_field<DecodeEntry::kPrecodeValueOffset, DecodeEntry::kPrecodeValueNBits>(e); }
-BL_INLINE_NODEBUG uint32_t precode_repeat(DecodeEntry e) noexcept { return extract_field<DecodeEntry::kPrecodeRepeatOffset, DecodeEntry::kPrecodeRepeatNBits>(e); }
+BL_INLINE_NODEBUG uint32_t first_literal_length(DecodeEntry32 e) noexcept { return base_length(e); }
+BL_INLINE_NODEBUG uint32_t first_literal_length(DecodeEntry64 e) noexcept { return e.distance & 0xFFu; }
 
-BL_INLINE_NODEBUG uint32_t extract_extra(BLBitWord src, DecodeEntry e) noexcept { return extract_entry(src, e) >> base_length(e); }
+BL_INLINE_NODEBUG uint32_t raw_payload(auto e) noexcept { return (e.value >> DecodeEntry32::kPayloadOffset) & 0xFFFFu; }
+BL_INLINE_NODEBUG uint32_t payload_field(auto e) noexcept { return extract_field<DecodeEntry32::kPayloadOffset, DecodeEntry32::kPayloadNBits>(e); }
+
+BL_INLINE_NODEBUG uint32_t precode_value(auto e) noexcept { return extract_field<DecodeEntry32::kPrecodeValueOffset, DecodeEntry32::kPrecodeValueNBits>(e); }
+BL_INLINE_NODEBUG uint32_t precode_repeat(auto e) noexcept { return extract_field<DecodeEntry32::kPrecodeRepeatOffset, DecodeEntry32::kPrecodeRepeatNBits>(e); }
+
+BL_INLINE_NODEBUG uint32_t extract_extra(BLBitWord src, auto e) noexcept { return extract_entry(src, e) >> base_length(e); }
+
+BL_INLINE_NODEBUG uint32_t match_distance(BLBitWord bits, DecodeEntry64 entry) noexcept {
+  uint32_t distance = entry.distance;
+#if defined(BL_TARGET_OPT_BMI2) && !defined(_MSC_VER)
+  uint32_t extra = __bextr_u32(uint32_t(bits), distance);
+#else
+  uint32_t extra = extract_n(bits >> (distance & 0xFFu), (distance >> 8) & 0xFFu);
+#endif
+  return ((distance >> 16) & 0x7FFFu) + extra;
+}
 
 } // {anonymous}
 } // {bl::Compression::Deflate::DecoderUtils}
@@ -147,11 +162,11 @@ struct DecoderBits {
     return msk.extract_index(bit_word);
   }
 
-  BL_INLINE_NODEBUG uint32_t extract(DecodeEntry entry) const noexcept {
+  BL_INLINE_NODEBUG uint32_t extract(DecodeEntry32 entry) const noexcept {
     return DecoderUtils::extract_n(bit_word, entry.value);
   }
 
-  BL_INLINE_NODEBUG uint32_t extract_extra(DecodeEntry entry) noexcept {
+  BL_INLINE_NODEBUG uint32_t extract_extra(auto entry) noexcept {
     return DecoderUtils::extract_extra(bit_word, entry);
   }
 
@@ -173,7 +188,11 @@ struct DecoderBits {
     bit_length -= n;
   }
 
-  BL_INLINE_NODEBUG void consumed(DecodeEntry n) noexcept {
+  BL_INLINE_NODEBUG void consumed(DecodeEntry32 n) noexcept {
+    consumed_unsafe(n.value);
+  }
+
+  BL_INLINE_NODEBUG void consumed(DecodeEntry64 n) noexcept {
     consumed_unsafe(n.value);
   }
 

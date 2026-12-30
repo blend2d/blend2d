@@ -25,10 +25,8 @@
 //     modifications. The fast specialization inserts literal pairs during table doubling, so they are replicated
 //     by the same copies that expand the base table.
 //
-//   - The `build_fast_table()` function is an addition to `build_decode_table()`, which adds literal pairs to literal
-//     entries, which can host two literals. This separate pass is used when decoding starts with small buffers and
-//     only enters the fast loop later. When buffers are already sufficient, construction is combined with the base
-//     table instead. Small buffers retain the cheaper single-symbol builder.
+//   - On 64-bit targets both loops use the same literal/length table. The root can expand in place to
+//     decode a complete match with one lookup when the input is large enough.
 //
 //   - The rest of the code uses libdeflate ideas, but it's original - even the decode entry struct uses a completely
 //     different layout. The main reason is that libdeflate decompressor only works with a single contiguous input
@@ -37,12 +35,8 @@
 //
 //   - Some optimizations that libdeflate doesn't do:
 //
-//       - End of table and invalid symbol are always handled via a sub-table, even when the code is smaller than the
-//         table size - in that case the subtable simply links itself.
-//
-//       - There is no sub-table entry type - if the entry is not literal or length (or offset / symbol in non-main
-//         table) it's ALWAYS a sub-table pointer, which could point to itself. This simplifies some logic in the
-//         decoder.
+//       - On the fast path, end-of-block entries can take the same lookup as a subtable link. Their
+//         metadata leads back to the same entry.
 //
 //       - The fast loop precalculates the number of SAFE iterations, which is decremented by one by literal symbols
 //         and decremented appropriately by offset+length symbols.
@@ -78,12 +72,12 @@ namespace bl::Compression::Deflate {
 // ================================
 
 // Static part of pre-code entries (the pre-code decode table never has subtables).
-static constexpr DecodeEntry kPrecodeDecodeResults[] = {
-  #define ENTRY(value, repeat, extra) {                       \
-    (uint32_t(value ) << DecodeEntry::kPrecodeValueOffset ) | \
-    (uint32_t(repeat) << DecodeEntry::kPrecodeRepeatOffset) | \
-    (uint32_t(extra ) << DecodeEntry::kFullLengthOffset   )   \
-  }
+static constexpr uint32_t kPrecodeDecodeResults[] = {
+  #define ENTRY(value, repeat, extra) (                       \
+    (uint32_t(value ) << DecodeEntry32::kPrecodeValueOffset ) | \
+    (uint32_t(repeat) << DecodeEntry32::kPrecodeRepeatOffset) | \
+    (uint32_t(extra ) << DecodeEntry32::kFullLengthOffset   )   \
+  )
 
   ENTRY(0 , 1, 0), ENTRY(1 , 1, 0), ENTRY(2 , 1 , 0), ENTRY(3 , 1, 0),
   ENTRY(4 , 1, 0), ENTRY(5 , 1, 0), ENTRY(6 , 1 , 0), ENTRY(7 , 1, 0),
@@ -95,9 +89,9 @@ static constexpr DecodeEntry kPrecodeDecodeResults[] = {
 };
 
 // Literals+Length decode entries.
-static constexpr DecodeEntry kLitLenDecodeResults[] = {
+static constexpr uint32_t kLitLenDecodeResults[] = {
   // Literal entries.
-  #define ENTRY(value) {(uint32_t(value) << DecodeEntry::kPayloadOffset) | uint32_t(1u << DecodeEntry::kLiteralCountOffset) | DecodeEntry::kLiteralFlag}
+  #define ENTRY(value) ((uint32_t(value) << DecodeEntry32::kPayloadOffset) | uint32_t(1u << DecodeEntry32::kLiteralCountOffset) | DecodeEntry32::kLiteralFlag)
 
   ENTRY(0)  , ENTRY(1)  , ENTRY(2)  , ENTRY(3)  , ENTRY(4)  , ENTRY(5)  , ENTRY(6)  , ENTRY(7)  ,
   ENTRY(8)  , ENTRY(9)  , ENTRY(10) , ENTRY(11) , ENTRY(12) , ENTRY(13) , ENTRY(14) , ENTRY(15) ,
@@ -135,14 +129,14 @@ static constexpr DecodeEntry kLitLenDecodeResults[] = {
   #undef ENTRY
 
   // End of block entry.
-  {DecodeEntry::kEndOfBlockFlag},
+  DecodeEntry32::kEndOfBlockFlag,
 
   // Length entries.
-  #define ENTRY(base, extra) {                            \
-    (uint32_t(base) << DecodeEntry::kPayloadOffset)     | \
-    (uint32_t(extra) << DecodeEntry::kFullLengthOffset) | \
-    DecodeEntry::kOffOrLenFlag                            \
-  }
+  #define ENTRY(base, extra) (                            \
+    (uint32_t(base) << DecodeEntry32::kPayloadOffset)     | \
+    (uint32_t(extra) << DecodeEntry32::kFullLengthOffset) | \
+    DecodeEntry32::kOffOrLenFlag                            \
+  )
 
   ENTRY(3  , 0) , ENTRY(4  , 0) , ENTRY(5  , 0) , ENTRY(6  , 0),
   ENTRY(7  , 0) , ENTRY(8  , 0) , ENTRY(9  , 0) , ENTRY(10 , 0),
@@ -156,16 +150,16 @@ static constexpr DecodeEntry kLitLenDecodeResults[] = {
   #undef ENTRY
 
   // These two entries are invalid - if they appear in a bit-stream the decoder should stop and report invalid data.
-  {DecodeEntry::kEndOfBlockFlag | DecodeEntry::kEndOfBlockInvalidFlag},
-  {DecodeEntry::kEndOfBlockFlag | DecodeEntry::kEndOfBlockInvalidFlag}
+  DecodeEntry32::kEndOfBlockFlag | DecodeEntry32::kEndOfBlockInvalidFlag,
+  DecodeEntry32::kEndOfBlockFlag | DecodeEntry32::kEndOfBlockInvalidFlag
 };
 
-static const DecodeEntry kOffsetDecodeResults[] = {
-  #define ENTRY(base, extra) {                            \
-    (uint32_t(base) << DecodeEntry::kPayloadOffset)     | \
-    (uint32_t(extra) << DecodeEntry::kFullLengthOffset) | \
-    DecodeEntry::kOffOrLenFlag                            \
-  }
+static constexpr uint32_t kOffsetDecodeResults[] = {
+  #define ENTRY(base, extra) (                            \
+    (uint32_t(base) << DecodeEntry32::kPayloadOffset)     | \
+    (uint32_t(extra) << DecodeEntry32::kFullLengthOffset) | \
+    DecodeEntry32::kOffOrLenFlag                            \
+  )
 
   ENTRY(1    , 0)  , ENTRY(2    , 0)  , ENTRY(3    , 0)  , ENTRY(4    , 0)  ,
   ENTRY(5    , 1)  , ENTRY(7    , 1)  , ENTRY(9    , 2)  , ENTRY(13   , 2)  ,
@@ -179,8 +173,8 @@ static const DecodeEntry kOffsetDecodeResults[] = {
   #undef ENTRY
 
   // These two entries are invalid - if they appear in a bit-stream the decoder should stop and report invalid data.
-  {DecodeEntry::kEndOfBlockFlag | DecodeEntry::kEndOfBlockInvalidFlag},
-  {DecodeEntry::kEndOfBlockFlag | DecodeEntry::kEndOfBlockInvalidFlag}
+  DecodeEntry32::kEndOfBlockFlag | DecodeEntry32::kEndOfBlockInvalidFlag,
+  DecodeEntry32::kEndOfBlockFlag | DecodeEntry32::kEndOfBlockInvalidFlag
 };
 
 // Compression::Deflate - Decode Table Building
@@ -188,32 +182,26 @@ static const DecodeEntry kOffsetDecodeResults[] = {
 
 namespace {
 
-BL_INLINE_NODEBUG DecodeEntry make_top_entry(DecodeEntry entry, uint32_t length) noexcept {
-  // Base value is an entry without any flags used to build entries.
-  uint32_t base_length = length << DecodeEntry::kBaseLengthOffset;
-  uint32_t full_length = length << DecodeEntry::kFullLengthOffset;
-
-  if (DecoderUtils::is_end_of_block(entry)) {
-    base_length = 0;
-  }
-
-  return DecodeEntry{entry.value + (full_length | base_length)};
+BL_INLINE_NODEBUG uint32_t make_top_value(uint32_t value, uint32_t length) noexcept {
+  uint32_t base_length = (value & DecodeEntry32::kEndOfBlockFlag) ? 0u : length;
+  return value + length + (base_length << DecodeEntry32::kBaseLengthOffset);
 }
 
-BL_INLINE_NODEBUG DecodeEntry make_sub_link(uint32_t start_index, uint32_t base_length, uint32_t full_length) noexcept {
-  return DecodeEntry{
-    (base_length << DecodeEntry::kBaseLengthOffset) |
-    (full_length << DecodeEntry::kFullLengthOffset) |
-    (start_index << DecodeEntry::kPayloadOffset   )
-  };
+template<typename Entry>
+BL_INLINE_NODEBUG Entry make_sub_link(uint32_t start_index, uint32_t base_length, uint32_t full_length) noexcept {
+  return Entry::from_value(
+    (base_length << DecodeEntry32::kBaseLengthOffset) |
+    (full_length << DecodeEntry32::kFullLengthOffset) |
+    (start_index << DecodeEntry32::kPayloadOffset)
+  );
 }
 
-BL_INLINE_NODEBUG DecodeEntry make_sub_entry(DecodeEntry entry, uint32_t length) noexcept {
-  // Base value is an entry without any flags used to build entries.
-  uint32_t base_length = length << DecodeEntry::kBaseLengthOffset;
-  uint32_t full_length = length << DecodeEntry::kFullLengthOffset;
-
-  return DecodeEntry{(entry.value & 0xFFFFFF3F) + full_length + base_length};
+template<typename Entry>
+BL_INLINE_NODEBUG uint32_t make_sub_value(uint32_t value, uint32_t length) noexcept {
+  // The 32-bit tail uses the low byte directly for the full length of a subtable literal.
+  if constexpr (sizeof(Entry) == sizeof(DecodeEntry32))
+    value &= 0xFFFFFF3Fu;
+  return value + length + (length << DecodeEntry32::kBaseLengthOffset);
 }
 
 //! Decode table type.
@@ -288,7 +276,7 @@ static BL_INLINE void count_codeword_lengths_simd(
 #endif
 
 struct LiteralCode {
-  DecodeEntry entry;
+  uint32_t value;
   uint32_t prefix;
 };
 
@@ -296,7 +284,7 @@ struct LiteralCode {
 // replicate the pair together with the single-symbol entries. Both component codewords are
 // shorter than this width, so their canonical codes have already been assigned.
 static BL_NOINLINE void seed_literal_pairs(
-  DecodeEntry table[],
+  DecodeEntry64 table[],
   const LiteralCode literals[],
   const uint32_t starts[],
   const uint32_t counts[],
@@ -313,16 +301,12 @@ static BL_NOINLINE void seed_literal_pairs(
       for (uint32_t bi = starts[b_length]; bi < b_end; bi++) {
         LiteralCode b = literals[bi];
         uint32_t prefix = a.prefix | (b.prefix << a_length);
-        table[prefix].value = a.entry.value + ((b.entry.value & 0xFF00u) << 8) + b_length +
-                              (1u << DecodeEntry::kLiteralCountOffset);
+        table[prefix] = DecodeEntry64::from_value(
+          a.value + ((b.value & 0xFF00u) << 8) + b_length + (1u << DecodeEntry32::kLiteralCountOffset));
       }
     }
   }
 }
-
-#if BL_TARGET_ARCH_BITS >= 64
-static uint32_t build_fast_table(DecodeTableInfo table_info, DecodeEntry decode_table[]) noexcept;
-#endif
 
 //! Build a table for fast decoding of symbols from a Huffman code. As input, this function takes the codeword length
 //! of each symbol which may be used in the code. As output, it produces a decode table for the canonical Huffman code
@@ -347,21 +331,26 @@ static uint32_t build_fast_table(DecodeTableInfo table_info, DecodeEntry decode_
 //!
 //! \param max_codeword_len The maximum allowed codeword length for this Huffman code. Must be `<= kMaxCodeWordLen`.
 //!
-//! \param fast_bits_out Receives the paired table width when `BuildFast` is true. The first symbol's metadata is
-//!   preserved in paired entries so the single-symbol tail loop can still use the base table width.
+//! \param match_codes Receives the canonical match codewords when `CollectMatchCodes` is true.
 //!
-//! Returns table metadata, or a zero table width if the codeword lengths do not form a valid Huffman code.
-template<bool BuildFast = false>
-static BL_NOINLINE DecodeTableInfo build_decode_table(
-  DecodeEntry decode_table[],
+//! Returns the root table width, or zero if the codeword lengths do not form a valid Huffman code.
+template<bool CollectMatchCodes = false, typename Entry>
+static BL_NOINLINE uint32_t build_decode_table(
+  Entry decode_table[],
   const uint8_t lens[],
   uint32_t num_syms,
-  const DecodeEntry decode_results[],
+  const uint32_t decode_results[],
   uint32_t max_table_bits,
   uint32_t max_codeword_len,
   DecodeTableType table_type,
-  uint32_t* fast_bits_out = nullptr
+  MatchCodeList* match_codes = nullptr
 ) noexcept {
+  constexpr bool kBuildPairs = sizeof(Entry) == sizeof(DecodeEntry64);
+  if constexpr (CollectMatchCodes) {
+    BL_ASSERT(match_codes != nullptr);
+    match_codes->count = 0;
+  }
+
   // Count how many codewords have each length, including 0.
   uint32_t len_counts[kMaxCodeWordLen + 1];
   uint32_t len_mask = 0;
@@ -402,9 +391,8 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
   uint32_t literal_starts[kMaxCodeWordLen + 1];
   uint32_t literal_count = 0;
 
-  if constexpr (BuildFast) {
+  if constexpr (kBuildPairs) {
     BL_ASSERT(table_type == DecodeTableType::kLitLen);
-    BL_ASSERT(fast_bits_out != nullptr);
 
     if (fast_bits < kDecoderLitLenTableBits) {
       fast_bits = bl_min<uint32_t>(bl_max<uint32_t>(fast_bits + 1u, 6u), kDecoderLitLenTableBits);
@@ -415,7 +403,6 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
     if (!merge_pairs) {
       fast_bits = table_bits;
     }
-    *fast_bits_out = fast_bits;
 
     if (merge_pairs) {
       // Derive literal counts from the histogram we already built. Subtracting at most 32
@@ -475,7 +462,7 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
 
   // Overfull code?
   if (BL_UNLIKELY(codespace_used > (1u << max_codeword_len))) {
-    return DecodeTableInfo{};
+    return 0u;
   }
 
   // Incomplete code?
@@ -489,43 +476,40 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
     // symbol to be used. Zlib allows 1 codeword for the litlen code, but not the pre-code. The RFC also doesn't
     // say whether, when there is 1 codeword, that codeword is '0' or '1'. zlib uses '0'.
     uint32_t table_size = 1u << table_bits;
-    DecodeEntry first_entry;
-    DecodeEntry invalid_entry = make_top_entry(DecodeEntry{DecodeEntry::kEndOfBlockFlag | DecodeEntry::kEndOfBlockInvalidFlag}, 1u);
+    uint32_t invalid_value = make_top_value(DecodeEntry32::kEndOfBlockFlag | DecodeEntry32::kEndOfBlockInvalidFlag, 1u);
+    uint32_t first_value = invalid_value;
 
     if (codespace_used == 0u) {
       // Only allow empty code to be used with offset table, like Zlib does. Precode and LitLen tables must use
       // at least one symbol each.
       if (table_type != DecodeTableType::kOffset) {
-        return DecodeTableInfo{};
+        return 0u;
       }
-
-      first_entry = invalid_entry;
     }
     else {
       // Allow codes with a single used symbol for litlen and offset tables, but not for the precode table.
       if (table_type == DecodeTableType::kPrecode) {
-        return DecodeTableInfo{};
+        return 0u;
       }
 
       if (codespace_used != (1u << (max_codeword_len - 1)) || len_counts[1] != 1) {
-        return DecodeTableInfo{};
+        return 0u;
       }
 
-      first_entry = make_top_entry(decode_results[sorted_syms[0]], 1u);
+      first_value = make_top_value(decode_results[sorted_syms[0]], 1u);
     }
 
+    if constexpr (CollectMatchCodes)
+      match_codes->append(first_value, 0u);
+
+    Entry first_entry = Entry::from_value(first_value);
+    Entry invalid_entry = Entry::from_value(invalid_value);
     for (uint32_t i = 0; i < table_size; i += 2) {
       decode_table[i + 0u] = first_entry;
       decode_table[i + 1u] = invalid_entry;
     }
 
-#if BL_TARGET_ARCH_BITS >= 64
-    if constexpr (BuildFast) {
-      DecodeTableInfo info{uint8_t(table_bits), uint8_t(max_codeword_len), uint16_t(literal_mask)};
-      *fast_bits_out = build_fast_table(info, decode_table);
-      return info;
-    }
-#endif
+    return table_bits;
   }
   else {
     // The lengths form a complete code. Now, enumerate the codewords in lexicographic order and fill the decode
@@ -563,28 +547,31 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
       do {
         // Fill the first entry for the current codeword.
         uint32_t sym = *sorted_syms++;
-        DecodeEntry entry = make_top_entry(decode_results[sym], len);
-        decode_table[codeword] = entry;
+        uint32_t value = make_top_value(decode_results[sym], len);
+        decode_table[codeword] = Entry::from_value(value);
 
-        if constexpr (BuildFast) {
+        if constexpr (CollectMatchCodes)
+          match_codes->append(value, codeword);
+
+        if constexpr (kBuildPairs) {
           if (merge_pairs && len + min_literal_length <= fast_bits && sym < 256u) {
-            literal_codes[literal_count++] = LiteralCode{entry, codeword};
+            literal_codes[literal_count++] = LiteralCode{value, codeword};
           }
         }
 
         if (codeword == cur_table_end - 1) {
           // Last codeword (all 1's).
           for (; len < fast_bits; len++) {
-            memcpy(&decode_table[cur_table_end], decode_table, cur_table_end * sizeof(DecodeEntry));
+            memcpy(&decode_table[cur_table_end], decode_table, cur_table_end * sizeof(Entry));
             cur_table_end <<= 1;
 
-            if constexpr (BuildFast) {
+            if constexpr (kBuildPairs) {
               if (merge_pairs) {
                 seed_literal_pairs(decode_table, literal_codes, literal_starts, literal_counts, min_literal_length, len + 1u);
               }
             }
           }
-          goto Done;
+          return fast_bits;
         }
 
         // To advance to the lexicographically next codeword in the canonical code, the codeword must be
@@ -602,10 +589,10 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
       // Advance to the next codeword length.
       do {
         if (++len <= table_bits) {
-          memcpy(&decode_table[cur_table_end], decode_table, cur_table_end * sizeof(DecodeEntry));
+          memcpy(&decode_table[cur_table_end], decode_table, cur_table_end * sizeof(Entry));
           cur_table_end <<= 1;
 
-          if constexpr (BuildFast) {
+          if constexpr (kBuildPairs) {
             if (merge_pairs) {
               seed_literal_pairs(decode_table, literal_codes, literal_starts, literal_counts, min_literal_length, len);
             }
@@ -614,8 +601,8 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
       } while ((count = len_counts[len]) == 0);
     }
 
-    // Process codewords with len > table_bits - these require subtables.
-    cur_table_end = 1u << table_bits;
+    // On 64-bit targets the root can grow in place. Keep subtable indices stable.
+    cur_table_end = kBuildPairs ? kDecoderFusedTableEntries : 1u << table_bits;
 
     uint32_t subtable_start = 0;            // start index of current subtable.
     uint32_t subtable_prefix = 0xFFFFFFFFu; // codeword prefix of current subtable.
@@ -643,11 +630,15 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
 
         cur_table_end = subtable_start + (1u << subtable_bits);
         // Create the entry that points from the main table to the subtable.
-        decode_table[subtable_prefix] = make_sub_link(subtable_start, table_bits, table_bits + subtable_bits);
+        decode_table[subtable_prefix] = make_sub_link<Entry>(subtable_start, table_bits, table_bits + subtable_bits);
       }
 
       // Fill the subtable entries for the current codeword.
-      DecodeEntry entry = make_sub_entry(decode_results[*sorted_syms++], len);
+      uint32_t value = make_sub_value<Entry>(decode_results[*sorted_syms++], len);
+      if constexpr (CollectMatchCodes)
+        match_codes->append(value, codeword);
+
+      Entry entry = Entry::from_value(value);
       uint32_t i = subtable_start + (codeword >> table_bits);
       uint32_t stride = 1u << (len - table_bits);
 
@@ -674,70 +665,72 @@ static BL_NOINLINE DecodeTableInfo build_decode_table(
     }
   }
 
-Done:
-  return DecodeTableInfo{
-    uint8_t(table_bits),
-    uint8_t(max_codeword_len),
-    uint16_t(literal_mask)
-  };
+  return table_bits;
 }
 
 #if BL_TARGET_ARCH_BITS >= 64
-static BL_NOINLINE uint32_t build_fast_table(DecodeTableInfo table_info, DecodeEntry decode_table[]) noexcept {
-  // Fast table bits represents the final "fast" table size in bits (8 -> 256 entries, 9 -> 512 entries, etc...).
-  uint32_t fast_table_bits = table_info.table_bits;
+static BL_NOINLINE void extend_litlen_table(Decoder& decoder) noexcept {
+  const MatchCodeList& lengths = decoder._length_codes;
+  const MatchCodeList& distances = decoder._distance_codes;
 
-  // If the table has no literals, don't build a fast table!
-  if (table_info.literal_mask == 0) {
-    return fast_table_bits;
+  if (!lengths.count || !distances.count)
+    return;
+
+  const uint32_t min_distance_bits = distances.codes[0].base_length;
+  uint32_t min_length_bits = kDecoderFusedTableBits;
+
+  for (uint32_t i = 0; i < lengths.count; i++) {
+    min_length_bits = bl_min(min_length_bits, uint32_t(lengths.codes[i].full_length));
   }
 
-  uint32_t min_literal_size = axl::ctz(table_info.literal_mask | (1u << fast_table_bits));
-
-  if (fast_table_bits < kDecoderLitLenTableBits) {
-    // If the current table bits is less than maximum table bits then don't grow it so much as we
-    // could spend more time building the fast table than actually decoding the Huffman stream.
-    fast_table_bits = bl_min<uint32_t>(bl_max<uint32_t>(fast_table_bits + 1, 6), kDecoderLitLenTableBits);
+  const uint32_t min_match_bits = min_length_bits + min_distance_bits;
+  if (min_match_bits > kDecoderFusedTableBits) {
+    return;
   }
 
-  // There is no reason to visit or expand a table when no two literal codes can fit in an entry.
-  if (min_literal_size * 2u > fast_table_bits) {
-    return table_info.table_bits;
+  // Use 11 bits when the match prefix fits. Fixed Huffman codes need 12 bits for fusion.
+  const uint32_t table_bits = bl_max(kDecoderLitLenTableBits, min_match_bits);
+  const uint32_t table_size = 1u << table_bits;
+
+  DecodeEntry64* table = decoder.tables.litlen_decode_table.entries;
+  for (uint32_t size = 1u << decoder._litlen_table_bits; size < table_size; size *= 2u) {
+    memcpy(table + size, table, size * sizeof(DecodeEntry64));
   }
 
-  // This is the table mask of a current table.
-  uint32_t regular_table_mask = DecoderUtils::mask32(table_info.table_bits);
-  uint32_t max_mergeable_size = fast_table_bits - bl_min<uint32_t>(min_literal_size, fast_table_bits);
-
-  uint32_t fast_table_size = 1 << fast_table_bits;
-  uint32_t dst_index = 0;
-
-  do {
-    uint32_t src_index = 0;
-
-    while (src_index <= regular_table_mask) {
-      DecodeEntry decode_entry = decode_table[src_index++];
-      if (DecoderUtils::is_literal(decode_entry)) {
-        uint32_t lit_len = DecoderUtils::base_length(decode_entry);
-        decode_entry.value = (decode_entry.value & 0xFF00FF00u) | (1u << DecodeEntry::kLiteralCountOffset) | lit_len;
-
-        if (lit_len <= max_mergeable_size) {
-          DecodeEntry consecutive_entry = decode_table[(dst_index >> lit_len) & regular_table_mask];
-          uint32_t consecutive_length = DecoderUtils::base_length(consecutive_entry);
-
-          if (DecoderUtils::is_literal(consecutive_entry) && lit_len + consecutive_length <= fast_table_bits) {
-            decode_entry.value += ((consecutive_entry.value & 0xFF00u) << 8) + (consecutive_length) + (1u << DecodeEntry::kLiteralCountOffset);
-          }
-        }
-      }
-
-      decode_table[dst_index++] = decode_entry;
+  for (uint32_t i = 0; i < lengths.count; i++) {
+    const MatchCode& length = lengths.codes[i];
+    if (length.full_length + min_distance_bits > table_bits) {
+      continue;
     }
 
-    regular_table_mask = dst_index - 1;
-  } while (dst_index < fast_table_size);
+    const uint32_t extra_count = 1u << (length.full_length - length.base_length);
+    for (uint32_t j = 0; j < distances.count; j++) {
+      const MatchCode& distance = distances.codes[j];
+      const uint32_t prefix_bits = length.full_length + distance.base_length;
 
-  return fast_table_bits;
+      if (prefix_bits > table_bits) {
+        break;
+      }
+
+      const uint32_t distance_extra_bits = distance.full_length - distance.base_length;
+      const uint32_t consumed_bits = prefix_bits + distance_extra_bits;
+      const uint32_t stride = 1u << prefix_bits;
+      uint32_t index = length.codeword | (distance.codeword << length.full_length);
+
+      for (uint32_t extra = 0; extra < extra_count; extra++) {
+        const DecodeEntry64 entry = DecodeEntry64::make_match(
+          consumed_bits, length.payload + extra, distance.payload, prefix_bits, distance_extra_bits);
+
+        for (uint32_t slot = index; slot < table_size; slot += stride) {
+          table[slot] = entry;
+        }
+
+        index += 1u << length.base_length;
+      }
+    }
+  }
+
+  decoder._litlen_table_bits = table_bits;
 }
 #endif
 
@@ -923,8 +916,6 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
       }
 
       case DecoderState::kStaticHuffmanHeader: {
-        BL_DECODER_UPDATE_STATISTICS(statistics.stream.static_block_count++);
-
         // Static Huffman block: build the decode tables for the static codes. Skip doing so if the tables are already
         // set up from an earlier static block; this speeds up decompression of degenerate input of many empty or very
         // short static blocks. Afterwards, the remainder is the same as decompressing a dynamic Huffman block.
@@ -934,7 +925,6 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
         }
 
         _flags |= DecoderFlags::kStaticTableActive;
-        _flags &=~DecoderFlags::kOptimizedTableActive;
 
         _litlen_symbol_count = kNumLitLenSymbols;
         _offset_symbol_count = kNumOffsetSymbols;
@@ -968,8 +958,6 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
         constexpr uint32_t kHeaderPrecodeLens = sizeof(BLBitWord) < 8u ? 3u : 4u;
         constexpr uint32_t kHeaderMinLength = (5u + 5u + 4u) + (3u * kHeaderPrecodeLens);
 
-        BL_DECODER_UPDATE_STATISTICS(statistics.stream.dynamic_block_count++);
-
         if (BL_UNLIKELY(bits.length() < kHeaderMinLength)) {
           goto NotEnoughInputBytes;
         }
@@ -978,7 +966,7 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
         _litlen_symbol_count = bits.extract<0>(5) + 257u;
         _offset_symbol_count = bits.extract<5>(5) + 1u;
 
-        _flags &= ~(DecoderFlags::kStaticTableActive | DecoderFlags::kOptimizedTableActive);
+        _flags &= ~DecoderFlags::kStaticTableActive;
         _work_index = kHeaderPrecodeLens;
         _work_count = bits.extract<10>(4) + 4u;
 
@@ -1056,7 +1044,7 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
         _work_index = 0;
 
         // Build a decode table for the precode.
-        _precode_table_info = build_decode_table(
+        _precode_table_bits = build_decode_table(
           tables.precode_decode_table.entries,
           tables.precode_lens,
           kNumPrecodeSymbols,
@@ -1065,7 +1053,7 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
           kMaxPreCodeWordLen,
           DecodeTableType::kPrecode);
 
-        if (_precode_table_info.table_bits == 0) {
+        if (_precode_table_bits == 0) {
           goto ErrorInvalidData;
         }
 
@@ -1078,7 +1066,7 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
         {
           uint32_t i = _work_index;
           uint32_t count = _litlen_symbol_count + _offset_symbol_count;
-          uint32_t precode_lookup_mask = DecoderUtils::mask32(_precode_table_info.table_bits);
+          uint32_t precode_lookup_mask = DecoderUtils::mask32(_precode_table_bits);
 
           do {
             // NOTE: We refill 1 byte per iteration - this should be okay considering the maximum
@@ -1092,7 +1080,7 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
             static_assert(kDecoderPrecodeTableBits == kMaxPreCodeWordLen);
 
             // Decode the next pre-code symbol.
-            DecodeEntry entry = tables.precode_decode_table[bits & precode_lookup_mask];
+            DecodeEntry32 entry = tables.precode_decode_table[bits & precode_lookup_mask];
 
             uint32_t presym = DecoderUtils::precode_value(entry);
             uint32_t entry_len = DecoderUtils::full_length(entry);
@@ -1156,54 +1144,42 @@ BLResult Decoder::decode(BLArray<uint8_t>& dst, BLSpan<const uint8_t> input) noe
         }
 
 BuildHuffmanTables:
-        _offset_table_info = build_decode_table(
+#if BL_TARGET_ARCH_BITS >= 64
+        _flags &= ~DecoderFlags::kFusedTableChecked;
+        constexpr bool kCollectMatchCodes = true;
+        MatchCodeList* length_codes = &_length_codes;
+        MatchCodeList* distance_codes = &_distance_codes;
+#else
+        constexpr bool kCollectMatchCodes = false;
+        MatchCodeList* length_codes = nullptr;
+        MatchCodeList* distance_codes = nullptr;
+#endif
+
+        _offset_table_bits = build_decode_table<kCollectMatchCodes>(
           tables.offset_decode_table.entries,
           tables.lens + _litlen_symbol_count,
           _offset_symbol_count,
           kOffsetDecodeResults,
           kDecoderOffsetTableBits,
           kMaxOffsetCodeWordLen,
-          DecodeTableType::kOffset);
+          DecodeTableType::kOffset,
+          distance_codes);
 
-        if (_offset_table_info.table_bits == 0) {
+        if (_offset_table_bits == 0) {
           goto ErrorInvalidData;
         }
 
-        // Build paired entries with the base table when the fast loop can run immediately.
-        // Leave room for the state loop's next bit-buffer refill. Small or fragmented inputs
-        // retain the single-symbol builder and can add pairs later if their buffers grow.
-#if BL_TARGET_ARCH_BITS >= 64
-        bool build_fast =
-          axl::ptr_byte_diff(src_ptr, src_end) >= Fast::kMinimumFastSrcBuffer + sizeof(BLBitWord) &&
-          axl::ptr_byte_diff(dst_ptr, dst_end) >= Fast::kMinimumFastDstBuffer;
+        _litlen_table_bits = build_decode_table<kCollectMatchCodes>(
+          tables.litlen_decode_table.entries,
+          tables.lens,
+          _litlen_symbol_count,
+          kLitLenDecodeResults,
+          kDecoderLitLenTableBits,
+          kMaxLitLenCodeWordLen,
+          DecodeTableType::kLitLen,
+          length_codes);
 
-        if (build_fast) {
-          _litlen_table_info = build_decode_table<true>(
-            tables.litlen_decode_table.entries,
-            tables.lens,
-            _litlen_symbol_count,
-            kLitLenDecodeResults,
-            kDecoderLitLenTableBits,
-            kMaxLitLenCodeWordLen,
-            DecodeTableType::kLitLen,
-            &_litlen_fast_table_bits);
-          _flags |= DecoderFlags::kOptimizedTableActive;
-        }
-        else
-#endif
-        {
-          _litlen_table_info = build_decode_table(
-            tables.litlen_decode_table.entries,
-            tables.lens,
-            _litlen_symbol_count,
-            kLitLenDecodeResults,
-            kDecoderLitLenTableBits,
-            kMaxLitLenCodeWordLen,
-            DecodeTableType::kLitLen);
-          _litlen_fast_table_bits = _litlen_table_info.table_bits;
-        }
-
-        if (_litlen_table_info.table_bits == 0) {
+        if (_litlen_table_bits == 0) {
           goto ErrorInvalidData;
         }
 
@@ -1223,12 +1199,17 @@ BuildHuffmanTables:
 
         // Fast loop is only implemented on 64-bit targets at the moment.
 #if BL_TARGET_ARCH_BITS >= 64
+        const size_t src_remaining = axl::ptr_byte_diff(src_ptr, src_end);
         // Only call fast decode func if both source and destination buffers have sufficient size.
-        if (axl::ptr_byte_diff(src_ptr, src_end) >= Fast::kMinimumFastSrcBuffer &&
-            axl::ptr_byte_diff(dst_ptr, dst_end) >= Fast::kMinimumFastDstBuffer) {
-          if (!bl_test_flag(_flags, DecoderFlags::kOptimizedTableActive)) {
-            _litlen_fast_table_bits = build_fast_table(_litlen_table_info, tables.litlen_decode_table.entries);
-            _flags |= DecoderFlags::kOptimizedTableActive;
+        if (src_remaining >= Fast::kMinimumFastSrcBuffer && axl::ptr_byte_diff(dst_ptr, dst_end) >= Fast::kMinimumFastDstBuffer) {
+          if (!bl_test_flag(_flags, DecoderFlags::kFusedTableChecked)) {
+            // A streaming block can span many chunks, so the table build can pay off even when the current chunk is small.
+            uint32_t fusion_threshold = _processed_bytes != 0u ? Fast::kMinimumFusedTableContinuationInput
+                                                               : Fast::kMinimumFusedTableInput;
+            if (src_remaining >= fusion_threshold) {
+              extend_litlen_table(*this);
+              _flags |= DecoderFlags::kFusedTableChecked;
+            }
           }
 
           bits.store_state(this);
@@ -1250,102 +1231,121 @@ BuildHuffmanTables:
 #endif // BL_TARGET_ARCH_BITS >= 64
 
         // Decompressing a Huffman block (either dynamic or static).
-        DecoderTableMask litlen_table_mask(_litlen_table_info.table_bits);
-        DecoderTableMask offset_table_mask(_offset_table_info.table_bits);
+        DecoderTableMask litlen_table_mask(_litlen_table_bits);
+        DecoderTableMask offset_table_mask(_offset_table_bits);
 
-        BL_DECODER_UPDATE_STATISTICS(statistics.tail.num_restarts++);
+        // Tail Loop
+        // ---------
 
-        // Tail Loop - Optimized
-        // ---------------------
+        // This is a generic loop for decoding literals and matches. The purpose of this loop is to be safe when it
+        // comes to both source and destination buffers - this means that it cannot read after `src_end` and it cannot
+        // write after `dst_end`. Typically, this loop executes only at the end of the decompression phase to handle
+        // the remaining bytes that cannot be processed by the fast loop.
+        for (;;) {
+#if BL_TARGET_ARCH_BITS >= 64
+          if (axl::ptr_byte_diff(src_ptr, src_end) >= sizeof(BLBitWord)) {
+            src_ptr += bits.refill_bit_word(axl::loadu_le<BLBitWord>(src_ptr));
+          }
+          else
+#endif
+          {
+            while (bits.can_refill_byte() && src_ptr != src_end) {
+              bits.refill_byte(*src_ptr++);
+            }
+          }
+
+          LitLenDecodeEntry entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
+          bool literal = DecoderUtils::is_literal(entry);
+#if BL_TARGET_ARCH_BITS >= 64
+          bool fused_match = entry.distance != 0u && !literal;
+#else
+          constexpr bool fused_match = false;
+#endif
+
+          if (!literal && !fused_match && !DecoderUtils::is_off_or_len(entry) && !DecoderUtils::is_end_of_block(entry)) {
+            uint32_t index = DecoderUtils::payload_field(entry) + bits.extract_extra(entry);
+            entry = tables.litlen_decode_table[index];
+            literal = DecoderUtils::is_literal(entry);
+          }
+
+          if (literal) {
+            uint32_t first_len = DecoderUtils::first_literal_length(entry);
+            if (BL_UNLIKELY(bits.length() < first_len))
+              goto NotEnoughInputBytes;
+            if (BL_UNLIKELY(dst_ptr == dst_end))
+              goto NotEnoughOutputBytes;
 
 #if BL_TARGET_ARCH_BITS >= 64
-        if (axl::ptr_byte_diff(src_ptr, src_end) >= sizeof(BLBitWord) && axl::ptr_byte_diff(dst_ptr, dst_end) >= 3) {
-          uint8_t* dst_end_minus_2 = dst_end - 2;
-
-          src_ptr += bits.refill_bit_word(axl::loadu_le<BLBitWord>(src_ptr));
-          DecodeEntry entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
-
-          while (dst_ptr < dst_end_minus_2 && axl::ptr_byte_diff(src_ptr, src_end) >= 8) {
-            BL_DECODER_UPDATE_STATISTICS(statistics.tail.num_iterations++);
-
-            BLBitWord refill_data = axl::loadu_le<BLBitWord>(src_ptr);
-            uint32_t length = DecoderUtils::payload_field(entry);
-
-            if (DecoderUtils::is_literal(entry)) {
-              BL_DECODER_UPDATE_STATISTICS(statistics.tail.quick_literal_entries++);
-              bits.consumed(DecoderUtils::base_length(entry));
-              entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
-              *dst_ptr++ = uint8_t(length & 0xFFu);
-
-              if (DecoderUtils::is_literal(entry)) {
-                BL_DECODER_UPDATE_STATISTICS(statistics.tail.quick_literal_entries++);
-                bits.consumed(DecoderUtils::base_length(entry));
-                length = DecoderUtils::payload_field(entry);
-
-                entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
-                *dst_ptr++ = uint8_t(length & 0xFFu);
-
-                if (DecoderUtils::is_literal(entry)) {
-                  BL_DECODER_UPDATE_STATISTICS(statistics.tail.quick_literal_entries++);
-                  bits.consumed(DecoderUtils::base_length(entry));
-                  length = DecoderUtils::payload_field(entry);
-
-                  entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
-                  *dst_ptr++ = uint8_t(length & 0xFFu);
-                }
-              }
-
-              src_ptr += bits.refill_bit_word(refill_data);
+            uint32_t pair_len = DecoderUtils::full_length(entry);
+            if (entry.literal_count() == 2u && bits.length() >= pair_len && axl::ptr_byte_diff(dst_ptr, dst_end) >= 2u) {
+              bits.consumed(pair_len);
+              axl::storeu_le(dst_ptr, uint16_t(entry.value >> 8));
+              dst_ptr += 2;
               continue;
             }
+#endif
+            bits.consumed(first_len);
+            *dst_ptr++ = uint8_t(entry.value >> 8);
+            continue;
+          }
 
-            DecoderBits saved_bits = bits;
-            length += bits.extract_extra(entry);
+          uint32_t full_len = DecoderUtils::full_length(entry);
+          if (BL_UNLIKELY(bits.length() < full_len))
+            goto NotEnoughInputBytes;
 
-            if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(entry))) {
-              BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_offset_entries++);
-              entry = tables.litlen_decode_table[length];
-              length = DecoderUtils::payload_field(entry);
-              bits.consumed(entry);
+          if (BL_UNLIKELY(!fused_match && DecoderUtils::is_end_of_block(entry))) {
+            bits.consumed(full_len);
+            if (BL_LIKELY(!DecoderUtils::is_end_of_block_invalid(entry)))
+              goto BlockDone;
+            else
+              goto ErrorInvalidData;
+          }
 
-              if (DecoderUtils::is_literal(entry)) {
-                BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_literal_entries++);
-                size_t entry_index = bits.extract(litlen_table_mask);
-                *dst_ptr++ = uint8_t(length & 0xFFu);
+          uint32_t length;
+#if BL_TARGET_ARCH_BITS >= 64
+          if (fused_match)
+            length = entry.match_length();
+          else
+#endif
+            length = DecoderUtils::payload_field(entry) + bits.extract_extra(entry);
 
-                src_ptr += bits.refill_bit_word(refill_data);
-                entry = tables.litlen_decode_table[entry_index];
-                continue;
+          if (BL_UNLIKELY(axl::ptr_byte_diff(dst_ptr, dst_end) < length)) {
+            _copy_remaining = length;
+            goto NotEnoughOutputBytes;
+          }
+
+          DecoderBits saved_bits = bits;
+          bits.consumed(full_len);
+
+          uint32_t offset;
+#if BL_TARGET_ARCH_BITS >= 64
+          if (fused_match) {
+            offset = DecoderUtils::match_distance(saved_bits.bit_word, entry);
+          }
+          else
+#endif
+          {
+            if constexpr (sizeof(BLBitWord) < 8) {
+              while (bits.can_refill_byte() && src_ptr != src_end) {
+                bits.refill_byte(*src_ptr++);
               }
 
-              if (BL_UNLIKELY(DecoderUtils::is_end_of_block(entry))) {
-                if (BL_LIKELY(!DecoderUtils::is_end_of_block_invalid(entry)))
-                  goto BlockDone;
-                else
-                  goto ErrorInvalidData;
+              // This would make the accumulator always full so we would be able to always read 28 bits from it
+              // in 32-bit mode.
+              if (src_ptr != src_end && bits.bit_length < 32) {
+                bits.bit_word |= BLBitWord(src_ptr[0]) << bits.bit_length;
               }
 
-              length += saved_bits.extract_extra(entry);
-              BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_length_entries++);
-            }
-            else {
-              bits.consumed(entry);
+              saved_bits = bits;
             }
 
-            BL_DECODER_UPDATE_STATISTICS(statistics.tail.match_entries++);
-
-            if (BL_UNLIKELY(axl::ptr_byte_diff(dst_ptr, dst_end) < length)) {
-              _copy_remaining = length;
-              bits = saved_bits;
-              goto NotEnoughOutputBytes;
-            }
-
-            DecodeEntry offset_entry = tables.offset_decode_table[bits.extract(offset_table_mask)];
-            uint32_t offset = DecoderUtils::payload_field(offset_entry) + bits.extract_extra(offset_entry);
+            DecodeEntry32 offset_entry = tables.offset_decode_table[bits.extract(offset_table_mask)];
+            full_len = DecoderUtils::full_length(offset_entry);
+            offset = DecoderUtils::payload_field(offset_entry) + bits.extract_extra(offset_entry);
 
             if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(offset_entry))) {
-              BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_offset_entries++);
               offset_entry = tables.offset_decode_table[offset];
+              full_len = DecoderUtils::full_length(offset_entry);
               offset = DecoderUtils::payload_field(offset_entry) + bits.extract_extra(offset_entry);
 
               if (BL_UNLIKELY(DecoderUtils::is_end_of_block(offset_entry))) {
@@ -1353,183 +1353,34 @@ BuildHuffmanTables:
               }
             }
 
-            size_t dst_size = axl::ptr_byte_diff(dst_start, dst_ptr);
-            if (BL_UNLIKELY(offset > dst_size)) {
-              goto ErrorInvalidData;
-            }
+            if (BL_UNLIKELY(bits.length() < full_len)) {
+              if constexpr (sizeof(BLBitWord) < 8) {
+                if (src_ptr == src_end) {
+                  // This is only needed in 32-bit mode as in 64-bit the bit-accumulator is long enough
+                  // to hold all 48 bits that can be required to hold both offset+length match data.
+                  state = DecoderState::kDecompressHuffmanInterruptedMatch;
 
-            bits.consumed(offset_entry);
-            src_ptr += bits.refill_bit_word(refill_data);
-
-            const uint8_t* match_ptr = dst_ptr - offset;
-            const uint8_t* match_end = match_ptr + length;
-
-            static_assert(kMinMatchLen == 3);
-            *dst_ptr++ = *match_ptr++;
-            *dst_ptr++ = *match_ptr++;
-            entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
-
-            do {
-              *dst_ptr++ = *match_ptr++;
-            } while (match_ptr != match_end);
-          }
-
-          bits.fix_length_after_fast_loop();
-        }
-#endif
-
-        // Tail Loop - Safe
-        // ----------------
-
-        // This is a generic loop for decoding literals and matches. The purpose of this loop is to be safe when it
-        // comes to both source and destination buffers - this means that it cannot read after `src_end` and it cannot
-        // write after `dst_end`. Typically, this loop executes only at the end of the decompression phase to handle
-        // the remaining bytes that cannot be processed by the fast loop.
-        for (;;) {
-          BL_DECODER_UPDATE_STATISTICS(statistics.tail.num_iterations++);
-
-          while (bits.can_refill_byte() && src_ptr != src_end) {
-            bits.refill_byte(*src_ptr++);
-          }
-
-          DecodeEntry entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
-          DecoderBits saved_bits = bits;
-
-          uint32_t base_len = DecoderUtils::base_length(entry);
-          uint32_t length = DecoderUtils::payload_field(entry);
-
-          if (DecoderUtils::is_literal(entry)) {
-            if (BL_UNLIKELY(dst_ptr == dst_end)) {
-              goto NotEnoughOutputBytes;
-            }
-
-            if (BL_UNLIKELY(bits.length() < base_len)) {
-              goto NotEnoughInputBytes;
-            }
-
-            BL_DECODER_UPDATE_STATISTICS(statistics.tail.quick_literal_entries++);
-            bits.consumed(base_len);
-
-            *dst_ptr++ = uint8_t(length & 0xFFu);
-            continue;
-          }
-
-          // NOTE: We can treat end-of-block as a sub-table - it has base_len equal to full_len, so we would
-          // just repeat the same lookup. The reason why to do this is to remove branches we don't want slightly
-          // penalizing end of block handling, but since it's rare compared to literals/lengths it's just fine.
-          uint32_t full_len = DecoderUtils::full_length(entry);
-          length += saved_bits.extract(full_len) >> base_len;
-
-          if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(entry))) {
-            BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_lookups++);
-
-            entry = tables.litlen_decode_table[length];
-            length = DecoderUtils::payload_field(entry);
-            full_len = DecoderUtils::full_length(entry);
-
-            if (bits.length() < full_len) {
-              goto NotEnoughInputBytes;
-            }
-
-            if (DecoderUtils::is_literal(entry)) {
-              BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_literal_entries++);
-
-              if (BL_UNLIKELY(dst_ptr == dst_end)) {
-                goto NotEnoughOutputBytes;
+                  _copy_remaining = length;
+                  goto NotEnoughInputBytes;
+                }
+                else {
+                  bits.consumed(8);
+                  bits.refill_byte(*src_ptr++);
+                  full_len -= 8;
+                }
               }
-
-              BL_ASSERT(bits.length() >= full_len);
-              bits.consumed(full_len);
-
-              *dst_ptr++ = uint8_t(length & 0xFFu);
-              continue;
-            }
-
-            length += saved_bits.extract_extra(entry);
-
-            if (BL_UNLIKELY(DecoderUtils::is_end_of_block(entry))) {
-              BL_ASSERT(bits.length() >= full_len);
-              bits.consumed(full_len);
-
-              if (BL_LIKELY(!DecoderUtils::is_end_of_block_invalid(entry)))
-                goto BlockDone;
-              else
-                goto ErrorInvalidData;
-            }
-
-            BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_length_entries++);
-          }
-
-          BL_DECODER_UPDATE_STATISTICS(statistics.tail.match_entries++);
-
-          bits.consumed(full_len);
-          if (BL_UNLIKELY(bits.overflown())) {
-            bits = saved_bits;
-            goto NotEnoughInputBytes;
-          }
-
-          if (BL_UNLIKELY(axl::ptr_byte_diff(dst_ptr, dst_end) < length)) {
-            _copy_remaining = length;
-            bits = saved_bits;
-            goto NotEnoughOutputBytes;
-          }
-
-          if constexpr (sizeof(BLBitWord) < 8) {
-            while (bits.can_refill_byte() && src_ptr != src_end) {
-              bits.refill_byte(*src_ptr++);
-            }
-
-            // This would make the accumulator always full so we would be able to always read 28 bits from it
-            // in 32-bit mode.
-            if (src_ptr != src_end && bits.bit_length < 32) {
-              bits.bit_word |= BLBitWord(src_ptr[0]) << bits.bit_length;
-            }
-
-            saved_bits = bits;
-          }
-
-          entry = tables.offset_decode_table[bits.extract(offset_table_mask)];
-          full_len = DecoderUtils::full_length(entry);
-          uint32_t offset = DecoderUtils::payload_field(entry) + bits.extract_extra(entry);
-
-          if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(entry))) {
-            BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_offset_entries++);
-            entry = tables.offset_decode_table[offset];
-            full_len = DecoderUtils::full_length(entry);
-            offset = DecoderUtils::payload_field(entry) + bits.extract_extra(entry);
-
-            if (BL_UNLIKELY(DecoderUtils::is_end_of_block(entry))) {
-              goto ErrorInvalidData;
-            }
-          }
-
-          if (BL_UNLIKELY(bits.length() < full_len)) {
-            if constexpr (sizeof(BLBitWord) < 8) {
-              if (src_ptr == src_end) {
-                // This is only needed in 32-bit mode as in 64-bit the bit-accumulator is long enough
-                // to hold all 48 bits that can be required to hold both offset+length match data.
-                state = DecoderState::kDecompressHuffmanInterruptedMatch;
-
+              else {
+                // In 64-bit mode this always means that there is not enough input bytes and that the input is
+                // exhausted.
+                bits = saved_bits;
                 _copy_remaining = length;
                 goto NotEnoughInputBytes;
               }
-              else {
-                bits.consumed(8);
-                bits.refill_byte(*src_ptr++);
-                full_len -= 8;
-              }
             }
-            else {
-              // In 64-bit mode this always means that there is not enough input bytes and that the input is
-              // exhausted.
-              bits = saved_bits;
-              _copy_remaining = length;
-              goto NotEnoughInputBytes;
-            }
-          }
 
-          BL_ASSERT(bits.length() >= full_len);
-          bits.consumed(full_len);
+            BL_ASSERT(bits.length() >= full_len);
+            bits.consumed(full_len);
+          }
 
           size_t dst_size = axl::ptr_byte_diff(dst_start, dst_ptr);
           if (BL_UNLIKELY(offset > dst_size)) {
@@ -1554,7 +1405,7 @@ BuildHuffmanTables:
         // a word size. When entering this state the litlen code was already processed and the decoded length was
         // stored to `_copy_remaining` so we only need to process the remaining offset part.
         if constexpr (sizeof(BLBitWord) < 8) {
-          DecoderTableMask offset_table_mask(_offset_table_info.table_bits);
+          DecoderTableMask offset_table_mask(_offset_table_bits);
           size_t length = _copy_remaining;
 
           // Since the user feeds data and is responsible for passing the destination buffer each time it feeds a
@@ -1565,7 +1416,7 @@ BuildHuffmanTables:
           }
 
           uint32_t entry_index = bits.extract(offset_table_mask);
-          DecodeEntry entry = tables.offset_decode_table[entry_index];
+          DecodeEntry32 entry = tables.offset_decode_table[entry_index];
 
           uint32_t full_len = DecoderUtils::full_length(entry);
           uint32_t offset = DecoderUtils::payload_field(entry) + (bits.extract(entry) >> DecoderUtils::base_length(entry));
@@ -1575,7 +1426,6 @@ BuildHuffmanTables:
           }
 
           if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(entry))) {
-            BL_DECODER_UPDATE_STATISTICS(statistics.tail.subtable_offset_entries++);
             entry = tables.offset_decode_table[offset];
             full_len = DecoderUtils::full_length(entry);
             offset = DecoderUtils::payload_field(entry);

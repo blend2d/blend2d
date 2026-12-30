@@ -9,6 +9,7 @@
 #include <blend2d/axl/commons.h>
 #include <blend2d/core/array_p.h>
 #include <blend2d/core/random_p.h>
+#include <blend2d/compression/deflate_decoder_fast_p.h>
 #include <blend2d/compression/deflate_decoder_p.h>
 #include <blend2d/compression/deflate_defs_p.h>
 #include <blend2d/compression/deflate_encoder_p.h>
@@ -947,6 +948,103 @@ TEST_CASE(compression_deflate_paired_table_blocks) {
     }
   }
 }
+
+#if BL_TARGET_ARCH_BITS >= 64
+TEST_CASE(compression_deflate_fused_matches) {
+  constexpr uint32_t kHistorySize = 32768u;
+  constexpr uint32_t kMatchPairs = 4096u;
+  BLArray<uint8_t> encoded;
+  BLArray<uint8_t> expected;
+  EXPECT_OK(expected.reserve(kHistorySize + kMatchPairs * 60u));
+
+  {
+    SimpleBitWriter writer(encoded);
+    writer.append(0, 3); // Non-final stored block.
+    writer.align_to_byte();
+    writer.append(kHistorySize, 16);
+    writer.append(0xFFFFu ^ kHistorySize, 16);
+    for (uint32_t i = 0; i < kHistorySize; i++) {
+      uint8_t value = uint8_t(i);
+      writer.append(value, 8);
+      EXPECT_OK(expected.append(value));
+    }
+
+    writer.append(3, 3); // Final fixed Huffman block.
+    for (uint32_t i = 0; i < kMatchPairs; i++) {
+      const uint32_t length = (i & 1u) ? 9u : 3u;
+      // Two consecutive 25-bit matches exercise both short copies sharing a refill.
+      for (uint32_t j = 0; j < 2; j++) {
+        writer.append(length == 3u ? 0x40u : 0x70u, 7);
+        writer.append(0x17u, 5); // Distance symbol 29.
+        writer.append(8191u, 13); // Distance 32768.
+        size_t start = expected.size() - kHistorySize;
+        for (size_t k = 0; k < length; k++)
+          EXPECT_OK(expected.append(expected[start + k]));
+      }
+
+      writer.append(0x70u, 7); // Length 9.
+      writer.append(0x08u, 5); // Distance 3. Repeat a non-power-of-two pattern.
+      size_t start = expected.size() - 3u;
+      for (size_t j = 0; j < 9u; j++)
+        EXPECT_OK(expected.append(expected[start + j]));
+
+      writer.append(0x70u, 7); // Length 9.
+      writer.append(0x0Cu, 5); // Distance symbol 6.
+      writer.append(0, 2); // Distance 9. The match ends exactly where the destination starts.
+      start = expected.size() - 9u;
+      for (size_t j = 0; j < 9u; j++)
+        EXPECT_OK(expected.append(expected[start + j]));
+
+      writer.append(0x8Cu, 8); // Literal 1.
+      EXPECT_OK(expected.append(uint8_t(1u)));
+
+      writer.append(0x40u, 7); // Length 3.
+      writer.append(0, 5); // Distance 1. This fused match overlaps its source.
+      uint8_t value = expected[expected.size() - 1u];
+      for (size_t j = 0; j < 3; j++)
+        EXPECT_OK(expected.append(value));
+
+      writer.append(0x58u, 7); // Length symbol 269.
+      writer.append(1, 2); // Length 20. This split match needs more than one copy of the repeated bytes.
+      writer.append(0, 5); // Distance 1.
+      for (size_t j = 0; j < 20; j++)
+        EXPECT_OK(expected.append(value));
+    }
+    writer.append(0, 7); // End of block.
+  }
+
+  // The first chunk reaches the fixed block but leaves too little compressed input for fusion.
+  constexpr size_t kFirstChunk = 5u + kHistorySize + 8u;
+  constexpr size_t kGateSize = Deflate::Fast::kMinimumFusedTableContinuationInput;
+  constexpr size_t chunk_sizes[] = {SIZE_MAX, kGateSize};
+  for (size_t chunk_size : chunk_sizes) {
+    BLArray<uint8_t> output;
+    EXPECT_OK(output.reserve(expected.size() + 1024u));
+    Deflate::Decoder decoder;
+    EXPECT_OK(decoder.init(Deflate::FormatType::kRaw));
+
+    EXPECT_EQ(decoder.decode(output, {encoded.data(), kFirstChunk}), BL_ERROR_DATA_TRUNCATED);
+    EXPECT_FALSE(bl_test_flag(decoder._flags, Deflate::DecoderFlags::kFusedTableChecked));
+
+    // Let the tail decoder resume the same table with matches split across input bytes.
+    const size_t tail_start = encoded.size() - 32u;
+    BLResult result = BL_ERROR_DATA_TRUNCATED;
+    for (size_t offset = kFirstChunk; offset < encoded.size() && result == BL_ERROR_DATA_TRUNCATED;) {
+      size_t count = offset < tail_start ? bl_min(chunk_size, tail_start - offset) : size_t(1);
+      result = decoder.decode(output, {encoded.data() + offset, count});
+      offset += count;
+    }
+
+    EXPECT_OK(result);
+    EXPECT_TRUE(output.equals(expected));
+    EXPECT_EQ(decoder._litlen_table_bits == Deflate::kDecoderFusedTableBits, chunk_size > kGateSize);
+    if (chunk_size > kGateSize) {
+      constexpr uint32_t kLength9Distance3 = 0x70u | (0x08u << 7);
+      EXPECT_TRUE(decoder.tables.litlen_decode_table[kLength9Distance3].is_short_copy());
+    }
+  }
+}
+#endif
 
 static void test_deflate_litrunlen(uint32_t compression_level) noexcept {
   // The content of this test comes from a libdeflate test - `test_litrunlen_overflow.c`.

@@ -32,9 +32,14 @@ DecoderFastResult decode_impl(
   bits.load_state(ctx);
 
   const DecodeTables& tables = ctx->tables;
+  const auto& litlen_table = tables.litlen_decode_table;
+  DecoderTableMask litlen_table_mask(ctx->_litlen_table_bits);
+  DecoderTableMask offset_table_mask(ctx->_offset_table_bits);
 
-  DecoderTableMask litlen_table_mask(ctx->_litlen_fast_table_bits);
-  DecoderTableMask offset_table_mask(ctx->_offset_table_info.table_bits);
+  // A refill supplies a full physical word. The lookahead must fit after two short entries
+  // or after one split match. A cold entry after a short copy gets a fresh refill.
+  static_assert(2u * (kDecoderFusedTableBits + kMaxExtraOffsetBits) + kDecoderFusedTableBits <= axl::bit_size_of<BLBitWord>);
+  static_assert(kMaxMatchBits + kDecoderFusedTableBits <= axl::bit_size_of<BLBitWord>);
 
   for (;;) {
     // Destination and source pointer conditions:
@@ -43,114 +48,150 @@ DecoderFastResult decode_impl(
     intptr_t src_remaining_iters = intptr_t(axl::ptr_byte_diff(src_ptr, src_end) >> kSrcBytesPerIterShift);
     intptr_t dst_remaining_iters = intptr_t(axl::ptr_byte_diff(dst_ptr, dst_end) >> kDstBytesPerIterShift);
 
-    // We can write up to kDstBytesPerIter bytes + one full match each iteration - if more bytes are written,
-    // safe_iters is recalculated.
-    intptr_t safe_iters = bl_min(src_remaining_iters - intptr_t(kSrcMinScratchShifted),
-                               dst_remaining_iters - intptr_t(kDstMinScratchShifted));
-
-    // NOTE: If safe_iters is low it will keep jumping to FastLoop_Restart too often, sometimes even after each
-    // iteration, so we really want a reasonable number of iterations to execute before recalculating.
-    if (safe_iters <= intptr_t(kMinimumFastIterationCount)) {
+    intptr_t batch_iters = bl_min(src_remaining_iters - intptr_t(kSrcMinScratchShifted),
+                                  dst_remaining_iters - intptr_t(kDstMinScratchShifted));
+    if (batch_iters <= intptr_t(kMinimumFastIterCount))
       break;
-    }
 
-    BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.num_restarts++);
+    // The short-copy flag shares the sign bit with the negative budget.
+    int32_t safe_iters = -int32_t(bl_min(batch_iters - 1, intptr_t(INT32_MAX)));
+
     src_ptr += bits.refill_bit_word(axl::loadu_le<BLBitWord>(src_ptr));
 
     // Decode one entry ahead here.
-    DecodeEntry entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
+    DecodeEntry64 entry = litlen_table[bits.extract(litlen_table_mask)];
 
-    while (safe_iters > 0) {
-      // Make sure that the safe loop assumption is not breached - if any of the following assertion fails
-      // it means that there is a bug, which must be fixed. The possible bug will be in the offset handler.
+    auto refill = [&]() noexcept {
       BL_ASSERT(axl::ptr_byte_diff(dst_ptr, dst_end) >= kDstBytesPerIter + kMaxMatchLen);
       BL_ASSERT(axl::ptr_byte_diff(src_ptr, src_end) >= kSrcBytesPerIter);
 
-      BLBitWord refill_data = axl::loadu_le<BLBitWord>(src_ptr);
+      src_ptr += bits.refill_bit_word(axl::loadu_le<BLBitWord>(src_ptr));
+    };
 
-      src_ptr += bits.refill_bit_word(refill_data);
-      uint32_t payload = DecoderUtils::raw_payload(entry);
+    auto copy_short_entry = [&]() noexcept {
+      uint32_t offset = DecoderUtils::match_distance(bits.bit_word, entry);
+      bits.consumed(entry);
 
-      if (DecoderUtils::is_literal(entry)) {
-        bits.consumed(entry);
-        size_t entry_index = bits.extract(litlen_table_mask);
+      uint32_t lit_count = entry.literal_count();
+      uint32_t advance = entry.output_size();
+      uint16_t literals = uint16_t(entry.value >> 8);
 
-        uint32_t lit_bits = entry.value & 0xFFu;
-        uint32_t lit_count = lit_bits >> 6;
+      entry = litlen_table[bits.extract(litlen_table_mask)];
 
-        entry = tables.litlen_decode_table[entry_index];
+      if (BL_UNLIKELY(offset > axl::ptr_byte_diff(dst_start, dst_ptr))) {
+        // At the start of the stream, a literal's dummy source may precede the output.
+        if (lit_count == 0u)
+          return false;
+        axl::storeu_le(dst_ptr, literals);
+      }
+      else {
+        uint8_t* copy_dst = dst_ptr + lit_count;
+        const uint8_t* match_ptr = copy_dst - offset;
 
-        if (BL_LIKELY(DecoderUtils::is_literal(entry))) {
-          bits.consumed(entry);
-          entry_index = bits.extract(litlen_table_mask);
-
-          payload += (entry.value >> 8) << (lit_count * 8u);
-          lit_count += (entry.value & 0xFFu) >> 6;
-          entry = tables.litlen_decode_table[entry_index];
-
-          axl::storeu_le(dst_ptr, payload);
-          dst_ptr += lit_count;
-
-          safe_iters--;
-          continue;
+        // A match overwrites the literal store. For literals, the copy only writes beyond
+        // the logical end of the output, within the space reserved by the fast loop.
+#if defined(BL_DECODER_USE_SWIZZLEV)
+        // Read the history before the literal store, which a close 16-byte load can overlap.
+        auto match = CopyContext::load_raw(match_ptr);
+        if (offset < advance) {
+          CopyContext match_ctx;
+          match_ctx.init_repeat(offset);
+          match = match_ctx.repeat(match);
+        }
+        axl::storeu_le(dst_ptr, literals);
+        CopyContext::store_raw(copy_dst, match);
+#else
+        axl::storeu_le(dst_ptr, literals);
+        if (offset >= DecodeEntry64::kShortCopySize) {
+          copy_bitwords<DecodeEntry64::kShortCopySize>(copy_dst, match_ptr);
         }
         else {
-          axl::storeu_le(dst_ptr, uint16_t(payload));
-          dst_ptr += lit_count;
-          payload = DecoderUtils::raw_payload(entry);
+          for (uint32_t i = 0; i < advance; i++)
+            copy_dst[i] = match_ptr[i];
+        }
+#endif
+      }
+
+      dst_ptr += advance;
+      safe_iters += int32_t((advance + (kDstBytesPerIter - 1u)) / kDstBytesPerIter);
+      return true;
+    };
+
+    for (;;) {
+      if (BL_LIKELY(entry.is_short_copy_with_iter(safe_iters))) {
+        refill();
+        if (BL_UNLIKELY(!copy_short_entry())) {
+          goto ErrorInvalidData;
+        }
+
+        // No need to check `safe_iters`, because it contains one iteration less for exactly this case.
+        if (entry.is_short_copy()) {
+          if (BL_UNLIKELY(!copy_short_entry())) {
+            goto ErrorInvalidData;
+          }
+          continue;
         }
       }
 
-      uint32_t length = payload + DecoderUtils::extract_extra(bits.bit_word, entry);
+      if (safe_iters >= 0)
+        break;
+
+      refill();
+
+      uint32_t length;
+      uint32_t offset;
+
+      if (entry.distance) {
+        length = entry.match_length();
+        offset = DecoderUtils::match_distance(bits.bit_word, entry);
+        bits.consumed(entry);
+        goto CopyMatch;
+      }
+
+      length = DecoderUtils::raw_payload(entry) + DecoderUtils::extract_extra(bits.bit_word, entry);
 
       if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(entry))) {
-        BLBitWord prev_bits = bits.bit_word;
-        entry = tables.litlen_decode_table[length & 0x7FFFu];
-
-        payload = DecoderUtils::raw_payload(entry);
-        refill_data = axl::loadu_le<BLBitWord>(src_ptr);
-
-        bits.consumed(entry);
-        src_ptr += bits.refill_bit_word(refill_data);
-
+        entry = litlen_table[length & 0x7FFFu];
         if (DecoderUtils::is_literal(entry)) {
-          entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
-          *dst_ptr++ = uint8_t(payload & 0xFFu);
-
-          safe_iters--;
+          *dst_ptr++ = uint8_t(entry.value >> 8);
+          bits.consumed(entry);
+          entry = litlen_table[bits.extract(litlen_table_mask)];
+          safe_iters++;
           continue;
         }
 
         if (BL_UNLIKELY(DecoderUtils::is_end_of_block(entry))) {
+          bits.consumed(entry);
           if (BL_LIKELY(!DecoderUtils::is_end_of_block_invalid(entry)))
             goto BlockDone;
           else
             goto ErrorInvalidData;
         }
 
-        length = payload + DecoderUtils::extract_extra(prev_bits, entry);
-      }
-      else {
-        bits.consumed(entry);
+        length = DecoderUtils::raw_payload(entry) + DecoderUtils::extract_extra(bits.bit_word, entry);
       }
 
-      // There must be space for the whole copy - if not it's a bug in the fast loop!
-      BL_ASSERT(axl::ptr_byte_diff(dst_ptr, dst_end) >= length + kDstBytesPerIter);
-
-      entry = tables.offset_decode_table[bits.extract(offset_table_mask)];
-      uint32_t offset = DecoderUtils::raw_payload(entry) + DecoderUtils::extract_extra(bits.bit_word, entry);
-
-      if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(entry))) {
-        entry = tables.offset_decode_table[offset];
-        offset = DecoderUtils::raw_payload(entry) + DecoderUtils::extract_extra(bits.bit_word, entry);
-
-        if (BL_UNLIKELY(DecoderUtils::is_end_of_block(entry))) {
-          goto ErrorInvalidData;
-        }
-      }
-
-      size_t dst_size = axl::ptr_byte_diff(dst_start, dst_ptr);
       bits.consumed(entry);
+
+      {
+        DecodeEntry32 offset_entry = tables.offset_decode_table[bits.extract(offset_table_mask)];
+        offset = DecoderUtils::raw_payload(offset_entry) + DecoderUtils::extract_extra(bits.bit_word, offset_entry);
+
+        if (BL_UNLIKELY(!DecoderUtils::is_off_or_len(offset_entry))) {
+          offset_entry = tables.offset_decode_table[offset];
+          offset = DecoderUtils::raw_payload(offset_entry) + DecoderUtils::extract_extra(bits.bit_word, offset_entry);
+
+          if (BL_UNLIKELY(DecoderUtils::is_end_of_block(offset_entry))) {
+            goto ErrorInvalidData;
+          }
+        }
+
+        bits.consumed(offset_entry);
+      }
+
+CopyMatch:
+      BL_ASSERT(axl::ptr_byte_diff(dst_ptr, dst_end) >= length + kDstBytesPerIter);
+      size_t dst_size = axl::ptr_byte_diff(dst_start, dst_ptr);
 
       if (BL_UNLIKELY(offset > dst_size)) {
         goto ErrorInvalidData;
@@ -162,24 +203,13 @@ DecoderFastResult decode_impl(
       uint8_t* copy_ptr = dst_ptr;
       dst_ptr += length;
 
-      safe_iters -= intptr_t((length + (kDstBytesPerIter - 1)) / kDstBytesPerIter);
-
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_up_to_8 += unsigned(length <= 8));
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_up_to_16 += unsigned(length <= 16));
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_up_to_32 += unsigned(length <= 32));
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_up_to_64 += unsigned(length <= 64));
-
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_more_than_8 += unsigned(length > 8));
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_more_than_16 += unsigned(length > 16));
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_more_than_32 += unsigned(length > 32));
-      BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_more_than_64 += unsigned(length > 64));
+      safe_iters += int32_t((length + (kDstBytesPerIter - 1)) / kDstBytesPerIter);
 
       if (BL_LIKELY(offset >= kCopyRegSize)) {
-        BL_DECODER_UPDATE_STATISTICS(ctx->statistics.fast.match_near++);
         CopyContext::store(copy_ptr, r0);
 
         r0 = CopyContext::load_raw(match_ptr + kCopyRegSize);
-        entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
+        entry = litlen_table[bits.extract(litlen_table_mask)];
         match_ptr += kCopyRegSize * 2u;
 
         CopyContext::store_raw(copy_ptr + kCopyRegSize, r0);
@@ -203,17 +233,20 @@ DecoderFastResult decode_impl(
         match_ctx.init_repeat(offset);
         r0 = match_ctx.repeat(r0);
 
-        match_ctx.init_rotate(offset);
-        entry = tables.litlen_decode_table[bits.extract(litlen_table_mask)];
+        entry = litlen_table[bits.extract(litlen_table_mask)];
 
         CopyContext::store(copy_ptr, r0);
         copy_ptr += kCopyRegSize;
 
-        BL_NOUNROLL
-        while (copy_ptr < dst_ptr) {
-          r0 = match_ctx.rotate(r0);
-          CopyContext::store(copy_ptr, r0);
-          copy_ptr += kCopyRegSize;
+        if (copy_ptr < dst_ptr) {
+          match_ctx.init_rotate(offset);
+
+          BL_NOUNROLL
+          do {
+            r0 = match_ctx.rotate(r0);
+            CopyContext::store(copy_ptr, r0);
+            copy_ptr += kCopyRegSize;
+          } while (copy_ptr < dst_ptr);
         }
       }
     }
