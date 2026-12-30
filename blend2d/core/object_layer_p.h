@@ -818,7 +818,7 @@ static BL_INLINE void atomic_object_destroy_populated(AtomicObject<T>& atomic_ob
 template<typename PopulateFn, typename T>
 static BL_INLINE BLResult atomic_object_get_or_populate(AtomicObject<T>& atomic_object, T& out, PopulateFn&& populate_fn) noexcept {
   if (atomic_object_is_populated(atomic_object)) {
-    out._d = atomic_object.obj._d;
+    copy_object(&out, &atomic_object.obj);
     return BL_SUCCESS;
   }
 

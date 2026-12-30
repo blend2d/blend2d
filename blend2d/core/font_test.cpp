@@ -35,12 +35,19 @@ TEST_CASE(core_font_cmap_coverage) {
   EXPECT_OK(font_data.create_from_data(resource_abeezee_regular_ttf, sizeof(resource_abeezee_regular_ttf)));
   EXPECT_OK(font_face.create_from_data(font_data, 0));
 
-  BLCoverageSet cmap_coverage;
-  EXPECT_OK(font_face.get_cmap_coverage(&cmap_coverage));
+  // Destroy each result before querying the cache again.
+  for (uint32_t i = 0; i < 2; i++) {
+    BLCoverageSet cmap_coverage;
+    EXPECT_OK(font_face.get_cmap_coverage(&cmap_coverage));
+    EXPECT_EQ(cmap_coverage.cardinality(), 252u);
+  }
 
-  // The font provides 252 characters - verify at least this.
-  uint32_t cardinality = cmap_coverage.cardinality();
-  EXPECT_EQ(cardinality, 252u);
+  BLCoverageSet cmap_coverage;
+  EXPECT_OK(cmap_coverage.add(0x10FFFFu));
+  EXPECT_OK(font_face.get_cmap_coverage(&cmap_coverage));
+  EXPECT_OK(font_face.reset());
+  EXPECT_TRUE(cmap_coverage.contains('A'));
+  EXPECT_EQ(cmap_coverage.cardinality(), 252u);
 }
 
 } // {bl::FontTests}

@@ -318,7 +318,7 @@ BLResult bl_font_face_get_cmap_coverage(const BLFontFaceCore* self, BLCoverageSe
   });
 
   if (result == BL_SUCCESS) {
-    ObjectLayer::move_object(out, &tmp);
+    ObjectLayer::assign_object_move(out, &tmp);
   }
 
   return result;
