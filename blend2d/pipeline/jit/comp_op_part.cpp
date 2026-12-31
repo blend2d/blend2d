@@ -379,15 +379,15 @@ void CompOpPart::src_fetch(Pixel& p, PixelCount n, PixelFlags flags, PixelPredic
     BL_ASSERT(n == PixelCount(1));
 
     if (p.is_rgba32()) {
-      if (!bl_test_flag(flags, PixelFlags::kImmutable)) {
-        if (bl_test_flag(flags, PixelFlags::kUC)) {
-          pc->new_vec128_array(p.uc, 1, "uc");
-          pc->v_cvt_u8_lo_to_u16(p.uc[0], _partial_pixel.pc[0]);
-        }
-        else {
-          pc->new_vec128_array(p.pc, 1, "pc");
-          pc->v_mov(p.pc[0], _partial_pixel.pc[0]);
-        }
+      if (bl_test_flag(flags, PixelFlags::kUC)) {
+        // NOTE: Always unpack to a new register, even when the pixel is immutable - `satisfy_pixels()` would unpack
+        // it in place without AVX, which would destroy the remaining pixels stored in `_partial_pixel`.
+        pc->new_vec128_array(p.uc, 1, "uc");
+        pc->v_cvt_u8_lo_to_u16(p.uc[0], _partial_pixel.pc[0]);
+      }
+      else if (!bl_test_flag(flags, PixelFlags::kImmutable)) {
+        pc->new_vec128_array(p.pc, 1, "pc");
+        pc->v_mov(p.pc[0], _partial_pixel.pc[0]);
       }
       else {
         p.pc.init(_partial_pixel.pc[0]);
