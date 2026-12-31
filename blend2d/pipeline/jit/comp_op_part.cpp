@@ -4237,15 +4237,11 @@ void CompOpPart::v_mask_proc_rgba32_vec(Pixel& out, PixelCount n, PixelFlags fla
         pc->v_add_i16(dv, dv, sv);
         pc->v_mul_u16(dv, dv, vm);
 
-        pc->vZeroAlphaW(vm, vm);
-        pc->v_inv255_u16(vm, vm);
-
-        pc->v_mul_u16(yv, yv, vm);
-
-        if (bl_test_flag(coverage_flags, PixelCoverageFlags::kImmutable)) {
-          pc->v_inv255_u16(vm[0], vm[0]);
-          pc->v_swizzle_u32x4(vm[0], vm[0], swizzle(2, 2, 0, 0));
-        }
+        // NOTE: The mask must not be inverted in place - `vm` can be a narrower view of a wider mask register and
+        // writing to it (VEX/EVEX encoding) would clear the upper part, which is still needed by the caller.
+        pc->vZeroAlphaW(zv, vm);
+        pc->v_inv255_u16(zv, zv);
+        pc->v_mul_u16(yv, yv, zv);
 
         pc->v_add_i16(dv, dv, yv);
         pc->v_div255_u16(dv);
