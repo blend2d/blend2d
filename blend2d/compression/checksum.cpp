@@ -159,9 +159,12 @@ void bl_compression_rt_init([[maybe_unused]] BLRuntimeContext* rt) noexcept {
     ft.adler32 = Compression::Checksum::adler32_update_sse2;
   }
 
+#if defined(BL_BUILD_OPT_SSE4_2)
   if (bl_runtime_has_sse4_2(rt)) {
     ft.crc32 = Compression::Checksum::crc32_update_sse4_2;
   }
+#endif // BL_BUILD_OPT_SSE4_2
+
 #endif // BL_TARGET_ARCH_X86
 
 #if defined(BL_BUILD_OPT_ASIMD)
