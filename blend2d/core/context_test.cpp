@@ -19,6 +19,88 @@
 
 namespace bl::ContextTests {
 
+TEST_CASE(core_context_async_target_copy) {
+  const BLRgba32 background(0xFF204060u);
+  const BLRgba32 foreground(0x80402010u);
+  const BLRectI rect(7, 3, 113, 111);
+
+  BLImage original(131, 117, BL_FORMAT_PRGB32);
+  BLContext init(original);
+  EXPECT_OK(init.fill_all(background));
+  EXPECT_OK(init.end());
+
+  BLImage expected;
+  EXPECT_OK(expected.assign_deep(original));
+
+  BLContext sync(expected);
+  EXPECT_OK(sync.fill_rect(rect, foreground));
+  EXPECT_OK(sync.end());
+
+  BLContextCreateInfo options{};
+  options.thread_count = 4;
+  options.flags = BL_CONTEXT_CREATE_FLAG_ISOLATED_THREAD_POOL;
+
+  BLImage target = original;
+  BLContext ctx;
+
+  EXPECT_OK(ctx.begin(target, options));
+  EXPECT_EQ(ctx.thread_count(), 4u);
+  EXPECT_NE(ObjectLayer::get_impl(&target), ObjectLayer::get_impl(&original));
+
+  EXPECT_OK(ctx.fill_rect(rect, foreground));
+  EXPECT_OK(ctx.flush(BL_CONTEXT_FLUSH_SYNC));
+  EXPECT_TRUE(target.equals(expected));
+  EXPECT_OK(ctx.end());
+
+  // A copy-only batch keeps external source pixels alive until the commands finish.
+  constexpr int kWidth = 67;
+  constexpr int kHeight = 73;
+  constexpr int kStride = 71;
+
+  uint32_t pixels[kHeight][kStride];
+  for (int y = 0; y < kHeight; y++) {
+    for (int x = 0; x < kStride; x++) {
+      pixels[y][x] = uint32_t(y * kStride + x) * 0x01010101u;
+    }
+  }
+
+  uint32_t destroy_count = 0;
+  auto destroy_func = [](void*, void*, void* user_data) noexcept {
+    ++*static_cast<uint32_t*>(user_data);
+  };
+
+  EXPECT_OK(target.create_from_data_const(kWidth, kHeight, BL_FORMAT_XRGB32, pixels[kHeight - 1],
+                                          -intptr_t(sizeof(pixels[0])), destroy_func, &destroy_count));
+  EXPECT_OK(expected.assign_deep(target));
+
+  EXPECT_OK(ctx.begin(target, options));
+  EXPECT_EQ(ctx.thread_count(), 4u);
+  EXPECT_EQ(destroy_count, 0u);
+
+  EXPECT_OK(ctx.flush(BL_CONTEXT_FLUSH_NO_FLAGS));
+  EXPECT_EQ(destroy_count, 0u);
+
+  EXPECT_OK(ctx.flush(BL_CONTEXT_FLUSH_SYNC));
+  EXPECT_EQ(destroy_count, 1u);
+  EXPECT_TRUE(target.equals(expected));
+
+  EXPECT_OK(ctx.end());
+  EXPECT_EQ(destroy_count, 1u);
+
+  // The queued copy reads the shared source after a write from another attached context.
+  BLContext writer(original);
+  EXPECT_TRUE(ObjectLayer::is_impl_mutable(ObjectLayer::get_impl(&original)));
+  target = original;
+
+  EXPECT_OK(ctx.begin(target, options));
+  EXPECT_NE(ObjectLayer::get_impl(&target), ObjectLayer::get_impl(&original));
+  EXPECT_OK(writer.fill_all(BLRgba32(0xFF112233u)));
+  EXPECT_OK(ctx.end());
+  EXPECT_OK(writer.end());
+
+  EXPECT_TRUE(target.equals(original));
+}
+
 TEST_CASE(core_context_state) {
   BLImage img(256, 256, BL_FORMAT_PRGB32);
   BLContext ctx(img);

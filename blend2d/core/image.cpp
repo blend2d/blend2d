@@ -106,19 +106,24 @@ static BL_INLINE BLResult image_check_create_from_data_params(int w, int h, BLFo
   return bytes_per_image > image_max_addressable_offset ? bl_make_error(BL_ERROR_IMAGE_TOO_LARGE) : BL_SUCCESS;
 }
 
-static void image_copy_data(uint8_t* dst_data, intptr_t dst_stride, const uint8_t* src_data, intptr_t src_stride, int w, int h, BLFormat format) noexcept {
+void copy_data(uint8_t* dst_data, intptr_t dst_stride, const uint8_t* src_data, intptr_t src_stride, int w, int h, BLFormat format) noexcept {
   size_t bytes_per_line = (size_t(unsigned(w)) * bl_format_info[format].depth + 7u) / 8u;
 
   if (intptr_t(bytes_per_line) == dst_stride && intptr_t(bytes_per_line) == src_stride) {
     // Special case that happens often - stride equals bytes-per-line (no gaps).
     memcpy(dst_data, src_data, bytes_per_line * unsigned(h));
   }
-  else {
+  else if (h > 0) {
     // Generic case - there are either gaps or source/destination is a sub-image.
     size_t gap = dst_stride > 0 ? size_t(dst_stride) - bytes_per_line : size_t(0);
-    for (unsigned y = unsigned(h); y; y--) {
+    for (;;) {
       memcpy(dst_data, src_data, bytes_per_line);
       axl::fill_items(dst_data + bytes_per_line, gap, uint8_t(0));
+
+      // Another stride adjustment after the last row could leave the backing buffer.
+      if (--h == 0) {
+        break;
+      }
 
       dst_data += dst_stride;
       src_data += src_stride;
@@ -315,18 +320,20 @@ BL_API_IMPL BLResult bl_image_assign_deep(BLImageCore* self, const BLImageCore* 
   BLSizeI size = other_impl->size;
   BLFormat format = BLFormat(other_impl->format);
 
-  if (format == BL_FORMAT_NONE)
+  if (format == BL_FORMAT_NONE) {
     return bl_image_reset(self);
+  }
 
   BLImageData dummy_image_data;
-  if (self_impl == other_impl)
+  if (self_impl == other_impl) {
     return bl_image_make_mutable(self, &dummy_image_data);
+  }
 
   BL_PROPAGATE(bl_image_create(self, size.w, size.h, format));
   self_impl = ObjectLayer::get_impl(self);
 
-  image_copy_data(static_cast<uint8_t*>(self_impl->pixel_data), self_impl->stride,
-                         static_cast<uint8_t*>(other_impl->pixel_data), other_impl->stride, size.w, size.h, format);
+  copy_data(static_cast<uint8_t*>(self_impl->pixel_data), self_impl->stride,
+            static_cast<const uint8_t*>(other_impl->pixel_data), other_impl->stride, size.w, size.h, format);
   return BL_SUCCESS;
 }
 
@@ -417,7 +424,7 @@ BL_API_IMPL BLResult bl_image_make_mutable(BLImageCore* self, BLImageData* data_
 
   ImagePrivateImpl* self_impl = ObjectLayer::get_impl(self);
   BLSizeI size = self_impl->size;
-  BLFormat format = (BLFormat)self_impl->format;
+  BLFormat format = static_cast<BLFormat>(self_impl->format);
 
   if (format != BL_FORMAT_NONE && !ObjectLayer::is_impl_mutable(self_impl)) {
     intptr_t stride = intptr_t(image_stride_for_width(uint32_t(size.w), bl_format_info[format].depth));
@@ -432,8 +439,8 @@ BL_API_IMPL BLResult bl_image_make_mutable(BLImageCore* self, BLImageData* data_
     data_out->format = format;
     data_out->flags = 0;
 
-    image_copy_data(static_cast<uint8_t*>(new_impl->pixel_data), new_impl->stride,
-                    static_cast<uint8_t*>(self_impl->pixel_data), self_impl->stride, size.w, size.h, format);
+    copy_data(static_cast<uint8_t*>(new_impl->pixel_data), new_impl->stride,
+              static_cast<const uint8_t*>(self_impl->pixel_data), self_impl->stride, size.w, size.h, format);
 
     return ObjectLayer::replace_object(self, &new_o);
   }

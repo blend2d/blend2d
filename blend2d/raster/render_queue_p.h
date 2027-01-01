@@ -249,9 +249,7 @@ public:
   BL_INLINE void mark_fetch_data() noexcept { _queue->_fetch_data_marks.set_at(_index); }
   BL_INLINE void mark_fetch_data(uint32_t v) noexcept { _queue->_fetch_data_marks.fill_at(_index, v); }
 
-  BL_INLINE void init_quantized_y0(uint8_t qy0) noexcept {
-    _queue->init_quantized_y0(_index, qy0);
-  }
+  BL_INLINE void init_quantized_y0(uint8_t qy0) noexcept { _queue->init_quantized_y0(_index, qy0); }
 
   //! \}
 };

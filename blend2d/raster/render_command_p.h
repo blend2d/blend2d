@@ -41,7 +41,8 @@ enum class RenderCommandType : uint8_t {
   kFillBoxA = 1,
   kFillBoxU = 2,
   kFillAnalytic = 3,
-  kFillBoxMaskA = 4
+  kFillBoxMaskA = 4,
+  kCopyFrom = 5
 };
 
 //! Raster command flags.
@@ -135,7 +136,7 @@ struct RenderCommand {
   union Payload {
     //! Payload used by FillBoxA, FillBoxU, FillMaskA, FillMaskU.
     FillBox box;
-    //! Payload used by FillBoxAMaskA.
+    //! Payload used by FillBoxMaskA and CopyTarget.
     FillBoxMaskA box_mask_a;
     //! Payload used by FillAnalytic in case of asynchronous rendering.
     FillAnalytic analytic;
@@ -218,6 +219,13 @@ struct RenderCommand {
     _payload.box_mask_a.mask_offset_i = mask_offset_i;
     _payload.box_mask_a.box_i = box_a;
     _type = RenderCommandType::kFillBoxMaskA;
+  }
+
+  BL_INLINE void init_copy_from(BLImageImpl* source) noexcept {
+    init_command(0);
+    _type = RenderCommandType::kCopyFrom;
+    _payload.box_mask_a.mask_image_i.ptr = source;
+    add_flags(RenderCommandFlags::kRetainsMaskImageData);
   }
 
   //! Sets edges of FillAnalytic or FillMaskAnalytic command.

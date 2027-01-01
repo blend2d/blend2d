@@ -29,6 +29,7 @@ struct ImagePrivateImpl : public BLImageImpl {
 
 namespace bl::ImageDetail {
 
+void copy_data(uint8_t* dst_data, intptr_t dst_stride, const uint8_t* src_data, intptr_t src_stride, int w, int h, BLFormat format) noexcept;
 BLResult free_impl(ImagePrivateImpl* impl) noexcept;
 
 } // {bl::ImageDetail}

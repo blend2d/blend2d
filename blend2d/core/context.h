@@ -1141,7 +1141,13 @@ public:
   //! These parameters can be used to specify the number of threads to be used during rendering and to select other
   //! features.
   //!
+  //! For an immutable `image`, an asynchronous context replaces it with a mutable target and queues a copy from the
+  //! original. The copy reads the source pixels when the batch runs. The image's reference count determines its
+  //! mutability independently of any contexts already attached to it.
+  //!
   //! The caller must give this context exclusive access to the target pixel buffer while rendering.
+  //! Call `flush(BL_CONTEXT_FLUSH_SYNC)` or release the last context reference before reading the target pixels.
+  //! Flush synchronously before using the target as a source image in that context.
   BL_INLINE_NODEBUG BLResult begin(BLImageCore& image, const BLContextCreateInfo& create_info) noexcept {
     return bl_context_begin(this, &image, &create_info);
   }
