@@ -37,7 +37,7 @@ static constexpr uint32_t kFilterTypePaeth         = 4u;
 static constexpr uint32_t kFilterTypeCount         = 5u;
 static constexpr uint32_t kFilterTypeDefault       = 5u;
 
-static constexpr uint32_t kFilterTypeAvg0          = 5u; //!< A synthetic filter used reverse-filter implementation.
+static constexpr uint32_t kFilterTypeAvg0          = 5u; //!< A synthetic filter used by reverse-filter implementation.
 
 static constexpr uint32_t kAPNGDisposeOpNone       = 0u; //!< No disposal of the current frame (next frame is drawn over it).
 static constexpr uint32_t kAPNGDisposeOpBackground = 1u; //!< The current frame is cleared to a transparent color.
@@ -138,10 +138,12 @@ struct PngDecoderImpl : public BLImageDecoderImpl {
     BLImageDecoderImpl::ctor(codec_);
     bl_call_ctor(png_pixel_data);
     bl_call_ctor(pixel_converter);
+    bl_call_ctor(previous_pixel_buffer);
   }
 
   //! Explicit destructor that destructs this Impl.
   BL_INLINE void dtor() noexcept {
+    bl_call_dtor(previous_pixel_buffer);
     bl_call_dtor(pixel_converter);
     bl_call_dtor(png_pixel_data);
     BLImageDecoderImpl::dtor();
