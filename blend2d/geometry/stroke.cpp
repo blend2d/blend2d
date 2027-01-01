@@ -7,6 +7,7 @@
 
 #include <blend2d/axl/lookuptable_p.h>
 #include <blend2d/axl/math_p.h>
+#include <blend2d/axl/vecops_p.h>
 #include <blend2d/core/matrix_p.h>
 #include <blend2d/core/path_p.h>
 #include <blend2d/geometry/bezier_p.h>
@@ -103,14 +104,6 @@ static BL_INLINE bool test_inner_join_intersection(const BLPoint& a0, const BLPo
                        join.x <= max.x, join.y <= max.y);
 }
 
-static BL_INLINE double conic_step_simplify_parameter(const BLPoint& v1, const BLPoint& v2, double w, double tolerance_mul_4) noexcept {
-  BLPoint v = v2 - v1;
-  double t = Math::madd(tolerance_mul_4, w, tolerance_mul_4);
-
-  // Smallest parameter step to satisfy tolerance condition.
-  return Math::pow(t / (bl_abs(w - 1.0) * magnitude(v)), 0.25);
-}
-
 static BL_INLINE bool test_collinear_normals(const BLPoint& n0, const BLPoint& n1) noexcept {
   BLPoint diff = (n0 - n1);
   return axl::bool_and(bl_abs(diff.x) < Geometry::kNormalCollinearityEpsilon,
@@ -146,7 +139,6 @@ public:
 
   double _miter_limit;         // Miter limit possibly clamped to a safe range.
   double _miter_limit_sq;      // Miter limit squared.
-  double _simplify_tolerance_mul_4;
 
   SideData _side_data[2];      // A and B data (outer/inner side).
 
@@ -171,7 +163,6 @@ public:
       _input_vertex_count(input.vertex_count),
       _options(options),
       _approx(approx),
-      _simplify_tolerance_mul_4(double(approx.simplify_tolerance) * 4.0),
       _c_path(c),
       _join_type(options.join()) {
 
@@ -300,9 +291,6 @@ public:
         BLPoint v2; // Vector of `p2 - _p1` (if any).
         BLPoint n1; // Unit normal of `v1`.
 
-        Conic c0, c1;
-        double t;
-
         if (_input_iter.is_line_to()) {
           // Line command, collinear curve converted to line or close of the figure.
           p1 = _input_iter.vertex(0);
@@ -373,13 +361,11 @@ LineTo:
 
         if (_input_iter.is_quad_to()) {
           // Quadratic curve segment.
-          c0[0] = s.p0;
-          c0[1] =_input_iter.vertex(0);
-          c0[2] =_input_iter.vertex(1);
+          Quad q(s.p0, _input_iter.vertex(0), _input_iter.vertex(1));
           _input_iter.advance<BL_PATH_CMD_QUAD>();
 
-          v1 = c0[1] - c0[0];
-          v2 = c0[2] - c0[1];
+          v1 = q[1] - q[0];
+          v2 = q[2] - q[1];
 
           double v1_mag_sq = magnitude_squared(v1);
           double cm = cross(v2, v1);
@@ -389,72 +375,39 @@ LineTo:
 
           if (bl_abs(cm) <= kCurveCollinearityEpsilon) {
             if (dot(v1, v2) < 0.0) {
-              BL_PROPAGATE(offset_quad_degenerate(s, c0[0], c0[1], c0[2]));
+              BL_PROPAGATE(offset_quad_degenerate(s, q[0], q[1], q[2]));
               continue;
             }
-            p1 = c0[2];
+            p1 = q[2];
             goto LineTo;
           }
 
           // Very small curve segment => straight line.
           if (v1_mag_sq < kProcessingDistanceEpsilonSq || magnitude_squared(v2) < kProcessingDistanceEpsilonSq) {
-            p1 = c0[2];
+            p1 = q[2];
             goto LineTo;
           }
-          else {
-            t = 1.0;
-            goto OffsetQuad;
-          }
+
+          BL_PROPAGATE(is_open() ? join_curve(s, n1) : open_curve(s, n1));
+          BL_PROPAGATE(offset_quad(s, q));
+          continue;
         }
 
         if (_input_iter.is_conic_to()) {
-          c1.assign_curve(s.p0, _input_iter.vertex(0), _input_iter.vertex(1), _input_iter.weight());
+          Conic c(s.p0, _input_iter.vertex(0), _input_iter.vertex(1), _input_iter.weight());
           _input_iter.advance<BL_PATH_CMD_CONIC>();
 
-          v1 = c1[1] - c1[0];
-          v2 = c1[2] - c1[1];
+          v1 = c[1] - c[0];
+          v2 = c[2] - c[1];
 
           if (axl::bool_or(is_zero(v1), is_zero(v2))) {
-            p1 = c1[2];
+            p1 = c[2];
             goto LineTo;
           }
 
           n1 = normal(unit_vector(v1));
-          t = conic_step_simplify_parameter(v1, v2, c1.w, _simplify_tolerance_mul_4);
-
-          if (axl::bool_and(t >= Math::kCurveMinT, t <= Math::kCurveMaxT)) {
-            conic_split(c1, c0, c1, t);
-          }
-          else {
-            t = 1.0;
-            c0 = c1;
-          }
-
-OffsetQuad:
-          if (!is_open()) {
-            BL_PROPAGATE(open_curve(s, n1));
-          }
-          else {
-            BL_PROPAGATE(join_curve(s, n1));
-          }
-
-          for (;;) {
-            double new_t = t / (1.0 - t);
-            BL_PROPAGATE(offset_quad(s, quad_ref(c0.vtx)));
-
-            if (t >= 1.0) {
-              break;
-            }
-
-            if (axl::bool_and(new_t >= Math::kCurveMinT, new_t <= Math::kCurveMaxT)) {
-              t = new_t;
-              conic_split(c1, c0, c1, t);
-            }
-            else {
-              t = 1.0;
-              c0 = c1;
-            }
-          }
+          BL_PROPAGATE(is_open() ? join_curve(s, n1) : open_curve(s, n1));
+          BL_PROPAGATE(offset_conic(s, conic_ref(c)));
           continue;
         }
 
@@ -682,7 +635,11 @@ SmoothPolyTo:
       Side side = side_from_normals(s.n0, n1);
       BLPoint m = s.n0 + n1;
       BLPoint k = m * d2(side) / magnitude_squared(m);
-      BLPoint w1 = n1 * d(side);
+
+      // Keep the offset packed. Otherwise Clang can split the vertex stores and scalarize
+      // the min/max comparisons when the next inner join reads those vertices as pairs.
+      Vec::f64x2 offset = Vec::f64x2(n1.x, n1.y) * d(side);
+      BLPoint w1(offset.x, offset.y);
 
       size_t miter_flag = 0;
 
@@ -1027,7 +984,7 @@ SmoothPolyTo:
     QuadDerivativeCoefficients dc = quad_derivative_coefficients(quad);
     s.inf_nan_checker.accumulate(dc.a);
 
-    // Cubic approximation can introduce collinear reversals in otherwise regular curves. Classify these
+    // Approximating curves can introduce collinear reversals in otherwise regular curves. Classify these
     // before solving offset cusps, reusing the derivative cross product needed by quad_offset_cusp_ts().
     // Its scale is four times the control-edge cross product used to classify quadratic path commands.
     if constexpr (kCheckDegenerate) {
@@ -1038,10 +995,17 @@ SmoothPolyTo:
 
     double ts[3];
     size_t tn = quad_offset_cusp_ts(dc, d(), ts, Math::kCurveMinT, Math::kCurveMaxT);
-    ts[tn++] = 1.0;
-
-    QuadCurveTsIter iter(quad, Span<const double>(ts, tn));
     double m = double(_approx.offset_parameter);
+
+    // Most conic pieces have no offset cusps. Avoid splitting them at t == 1.
+    QuadCurveTsIter iter;
+    if (tn == 0) {
+      iter.part.assign_curve(quad);
+    }
+    else {
+      ts[tn++] = 1.0;
+      iter.reset(quad, Span<const double>(ts, tn));
+    }
 
     do {
       for (;;) {
@@ -1069,7 +1033,7 @@ SmoothPolyTo:
           return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
         }
       }
-    } while (iter.next());
+    } while (tn && iter.next());
 
     return BL_SUCCESS;
   }
@@ -1090,6 +1054,15 @@ SmoothPolyTo:
 
     a_out().quad_to(p1 + k1, p2 + k2);
     b_out().quad_to(p1 - k1, p2 - k2);
+  }
+
+  BL_INLINE_IF_NOT_DEBUG BLResult offset_conic(State& s, ConicRef curve) noexcept {
+    // Keep the main stroke loop's state in registers across runs of line segments.
+    State state = s;
+    BL_PROPAGATE(approximate_conic_with_quads(curve, double(_approx.simplify_tolerance),
+      [&](QuadRef q) noexcept -> BLResult { return offset_quad<true>(state, q); }));
+    s = state;
+    return BL_SUCCESS;
   }
 
   struct CubicApproximateSink {

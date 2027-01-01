@@ -291,7 +291,16 @@ public:
 
         case BL_PATH_CMD_CONIC: {
           Conic c(p, it.vertex(0), it.vertex(1), it.weight());
-          BL_PROPAGATE(approximate_conic_with_quads(conic_ref(c), _tolerance, dash_quad));
+
+          // A very light conic is within w * |p0 - 2*p1 + p2| / (2*(1+w)) of its chord.
+          // Avoid splitting quads whose endpoint tangent can underflow during angle subdivision.
+          BLPoint v = (c[2] - c[1]) - (c[1] - c[0]);
+          if (c.w < 1.0 && magnitude(v * c.w) <= 2.0 * _tolerance * (1.0 + c.w)) {
+            BL_PROPAGATE(line(c[0], c[2]));
+          }
+          else {
+            BL_PROPAGATE(approximate_conic_with_quads(conic_ref(c), _tolerance, dash_quad));
+          }
           p = c[2];
           it.advance<BL_PATH_CMD_CONIC>();
           break;

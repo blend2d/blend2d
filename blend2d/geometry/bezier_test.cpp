@@ -307,12 +307,53 @@ TEST_CASE(geometry_approximate_conic_with_quads) {
       max_dev = bl_max(max_dev, Math::sqrt(min_dist_sq));
     }
 
-    // The parameter-step estimator is a first-order heuristic (the same one used by stroking), so the actual
-    // deviation can slightly exceed the nominal tolerance - allow a small margin. The point is that the spline
-    // tracks the conic tightly (a fraction of a unit on a ~100-unit arc) and scales with `simplify_tolerance`.
     TEST_LOG("w=%g -> %zu quads, max deviation = %g", w, quad_count, max_dev);
-    EXPECT_LE(max_dev, simplify_tolerance * 2.0)
+    EXPECT_LE(max_dev, simplify_tolerance)
       .message("Conic->quad approximation exceeded tolerance for w=%g (max_dev=%g)", w, max_dev);
+  }
+}
+
+// In the frame (-1, 0), (0, 1), (1, 0), the conic satisfies y^2 = w^2 * ((1-y)^2 - x^2).
+// Compare at the same x, without a polyline or a closest-point estimate near the sharp bend.
+TEST_CASE(geometry_conic_quad_error_bound) {
+  constexpr double tolerance = 0.005;
+  const double weights[] = {
+    1e-30, 0.0625, 0.5, 0.7071067811865476, 1.0 - 1e-9, 1.0, 1.0 + 1e-9,
+    2.0, 5.0, 16.0, 100.0, 1e4, 1e6, 1e10, 1e30, 1e155, axl::max_value<double>()
+  };
+
+  for (double size : {100.0, 1e4, 1e8}) {
+    const BLPoint points[] = {BLPoint(-size, 0), BLPoint(0, size), BLPoint(size, 0)};
+    for (double w : weights) {
+      size_t count = 0;
+      double max_error = 0.0;
+      BLPoint last = points[0];
+      BLResult result = approximate_conic_with_quads(conic_ref(points, w), tolerance, [&](QuadRef q) noexcept -> BLResult {
+        EXPECT_EQ(q[0], last);
+        EXPECT_TRUE(Math::is_finite(q[1]) && Math::is_finite(q[2]));
+        EXPECT_LE(q[0].x, q[1].x);
+        EXPECT_LE(q[1].x, q[2].x);
+        last = q[2];
+        count++;
+
+        for (uint32_t i = 0; i <= 32; i++) {
+          BLPoint p = quad_evaluate_precise(q, double(i) / 32.0);
+          double x = p.x / size;
+          double v = (1.0 - x) * (1.0 + x);
+          double y = v / (1.0 + Math::hypot(x, Math::sqrt(v) / w));
+          max_error = bl_max(max_error, bl_abs(p.y - size * y));
+        }
+        return BL_SUCCESS;
+      });
+
+      EXPECT_EQ(result, BL_SUCCESS);
+      EXPECT_EQ(last, points[2]);
+      EXPECT_LE(max_error, tolerance + 8.0 * size * std::numeric_limits<double>::epsilon())
+        .message("size=%g w=%g error=%.12g", size, w, max_error);
+      if (w >= 1e30) {
+        EXPECT_EQ(count, 2u);
+      }
+    }
   }
 }
 

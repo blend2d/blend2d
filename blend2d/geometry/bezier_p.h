@@ -1636,42 +1636,89 @@ static BL_INLINE BLPoint* split_conic_to_spline(const BLPoint p[3], double w, BL
   return out;
 }
 
-//! Approximates a conic `curve` by a quad spline, invoking `callback` for each emitted quad.
+//! Approximates a conic of positive finite weight by dropping the weight of each piece.
 //!
-//! The conic is split repeatedly and the weight of each sufficiently-flat sub-conic is dropped, so its
-//! control polygon is used directly as the quad. The parameter step is chosen so that dropping the weight
-//! stays within `simplify_tolerance`. Unlike elevating the conic to a cubic first and then approximating
-//! that cubic with quads (which stacks two approximations), this operates on the conic directly and so
-//! avoids the extra error of the intermediate cubic. A conic with `w == 1` is already a quad and is emitted
-//! as a single quad.
+//! Match points by the difference X of their last and first barycentric coordinates. X increases
+//! from -1 to 1 on both the conic and the quad spline, so this covers both curves. Changing the
+//! middle coordinate Y at fixed X moves the point along (2*p1 - p0 - p2) / 2. On the conic,
+//! Z = w + (1/w - w)*Y satisfies Z^2 = 1 + (w^2 - 1)*X^2, so Z >= min(w, 1).
+//!
+//! Substituting a quad of dropped weight h at parameter t adds 16*t^2*(1-t)^2*e*(e+2) to Z^2,
+//! where e = (h-1)^2 / (2*h). Thus the increase in Z is at most e / min(w, 1), bounding the
+//! distance by |p0 - 2*p1 + p2| * max(w, 1) * e / (2*|w^2 - 1|) for every piece.
 template<typename Callback>
 static BL_INLINE BLResult approximate_conic_with_quads(ConicRef curve, double simplify_tolerance, const Callback& callback) noexcept {
   double w = curve.w;
-  BLPoint v = (curve[2] - curve[1]) - (curve[1] - curve[0]);
+  double len = magnitude((curve[2] - curve[1]) - (curve[1] - curve[0]));
 
-  // Smallest parameter step so that dropping a sub-conic's weight satisfies the tolerance condition. When
-  // `w == 1` (or the control polygon is degenerate) the denominator is zero and `t` is infinite, so the loop
-  // is skipped and the whole curve is emitted as a single quad below.
-  double t = Math::pow((4.0 * simplify_tolerance * (w + 1.0)) / (bl_abs(w - 1.0) * magnitude(v)), 1.0 / 4.0);
+  // Scale both factors of |w^2 - 1| before multiplying to avoid overflow and cancellation near 1.
+  double scale = 1.0 / bl_max(1.0, w);
+  double diff = bl_abs(w - 1.0) * scale;
+  double sum = (w + 1.0) * scale;
 
-  Conic<BLPoint> c0(curve[0], curve[1], curve[2], w);
-
-  // Peel off `[0, t]` pieces as quads while a single quad doesn't already cover the whole remaining curve.
-  while (t > 0.0 && t < 1.0) {
-    Conic<BLPoint> c1, c2;
-    conic_split(conic_ref(c0), conic_out(c1), conic_out(c2), t);
-
-    BLPoint quad[3] = { c1[0], c1[1], c1[2] };
-    BL_PROPAGATE(callback(quad_ref(quad)));
-
-    // Reparametrize so the constant absolute step maps onto the remaining `[t, 1]` sub-conic.
-    t = t / (1.0 - t);
-    c0 = c2;
+  // The maximum deviation for a single quad occurs at the midpoint. This also handles w == 1.
+  if (diff * len <= 4.0 * simplify_tolerance * sum) {
+    return callback(quad_ref(curve.vtx));
   }
 
-  // The remaining sub-conic is flat enough - emit it as a single quad (weight dropped).
-  BLPoint quad[3] = { c0[0], c0[1], c0[2] };
-  return callback(quad_ref(quad));
+  // At fixed X both the conic and the two half-quads are within 1/(1+w) of the control
+  // polygon in Y. This handles arbitrarily large weights without squaring them.
+  if (BL_UNLIKELY(len * scale <= 2.0 * simplify_tolerance * sum)) {
+    Conic a, b;
+    conic_split(curve, a, b);
+    BL_PROPAGATE(callback(quad_ref(a.vtx)));
+    return callback(quad_ref(b.vtx));
+  }
+
+  // Solve (h-1)^2 / (2*h) = e on the same side of one as w, without cancellation.
+  double d = diff * sum;
+  double e = (2.0 * simplify_tolerance * d) / (len * scale);
+  double r = Math::sqrt(e * (e + 2.0));
+  double h = 1.0 + e + r;
+  if (w < 1.0) {
+    h = 1.0 / h;
+  }
+
+  // Write w = cos(A), h = cos(B) (cosh and sinh for w > 1). The homogeneous parameters
+  // (x, y) = (sin(i*B), sin(A-i*B)) / sin(A) advance by one equal-weight piece via
+  // the addition formulas, with g = sin(B) / sin(A). The first split is at g / (g + b).
+  // Stop when i*B reaches A, leaving at most one step for the last quad.
+  double g = Math::sqrt(2.0 * r * h / d) * scale;
+  double a = h + w * g;
+  double b = h - w * g;
+  double x = 0.0, y = 1.0;
+  double nx = g, ny = b;
+
+  Quad q;
+  q[0] = curve[0];
+  while (ny > 0.0) {
+    if (BL_UNLIKELY(!(ny < y))) {
+      return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
+    }
+
+    // Project the blossoms of the original conic. Normalize explicitly to avoid accumulating
+    // drift in the points over many steps.
+    double c0 = y * ny;
+    double c1 = w * (x * ny + y * nx);
+    double c2 = x * nx;
+    double p0 = ny * ny;
+    double p1 = w * (2.0 * nx * ny);
+    double p2 = nx * nx;
+    q[1] = (curve[0] * c0 + curve[1] * c1 + curve[2] * c2) / (c0 + c1 + c2);
+    q[2] = (curve[0] * p0 + curve[1] * p1 + curve[2] * p2) / (p0 + p1 + p2);
+    BL_PROPAGATE(callback(q));
+
+    q[0] = q[2];
+    x = nx;
+    y = ny;
+    nx = a * x + g * y;
+    ny = b * y - g * x;
+  }
+
+  // Finish at (1, 0), preserving the exact endpoint and final tangent.
+  q[1] = (curve[1] * (w * y) + curve[2] * x) / (w * y + x);
+  q[2] = curve[2];
+  return callback(q);
 }
 
 static constexpr uint32_t kMaxConicQuadDepth = 5;
