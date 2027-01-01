@@ -316,6 +316,71 @@ TEST_CASE(geometry_approximate_conic_with_quads) {
   }
 }
 
+// Heavy conics have a sharp bend, which steps of equal size would miss. The largest weights must not overflow either.
+TEST_CASE(geometry_approximate_heavy_conic_with_quads) {
+  static constexpr double kTolerance = 0.005;
+
+  const BLPoint shapes[][3] = {
+    { BLPoint(0, 0), BLPoint(50, 100), BLPoint(100, 0) },
+    { BLPoint(0, 0), BLPoint(130, 40), BLPoint(100, 0) },
+    { BLPoint(0, 0), BLPoint(5e7, 1e8), BLPoint(1e8, 0) }
+  };
+  const double weights[] = { 1e-30, 1e-3, 0.5, 1.0, 2.0, 5.0, 100.0, 1e3, 1e4, 1e6, 1e10, 1e30, 1e155, 1e300, 1.7e308 };
+
+  for (const auto& conic : shapes) {
+    // With `p = u * p0 + v * p1 + s * p2` and `u + v + s = 1`, a point is on the conic if `v^2 = 4 * w^2 * u * s`. The
+    // distance to it is about the error of this divided by its gradient.
+    double area = cross(conic[1], conic[2]);
+    BLPoint dv(conic[2].y / area, -conic[2].x / area);
+    BLPoint ds(-conic[1].y / area, conic[1].x / area);
+    BLPoint du = -(dv + ds);
+
+    for (double w : weights) {
+      // Both sides are scaled so that they don't overflow.
+      double v_scale = w > 1.0 ? 1.0 / w / w : 1.0;
+      double us_scale = w > 1.0 ? 4.0 : 4.0 * w * w;
+
+      BLPoint middle = (conic[0] + conic[2]) * (0.5 / (1.0 + w)) + conic[1] * (w / (1.0 + w));
+      BLPoint last = conic[0];
+      double max_distance = 0.0;
+      double distance_to_middle = Math::inf<double>();
+
+      BLResult result = approximate_conic_with_quads(conic_ref(conic, w), kTolerance, [&](QuadRef q) noexcept -> BLResult {
+        EXPECT_EQ(q[0], last);
+        last = q[2];
+
+        for (uint32_t i = 0; i <= 32; i++) {
+          BLPoint p = quad_evaluate_precise(q, double(i) / 32.0);
+          double v = dot(p, dv);
+          double s = dot(p, ds);
+          double u = 1.0 - v - s;
+
+          double error = bl_abs(v_scale * v * v - us_scale * u * s);
+          double gradient = magnitude(2.0 * v_scale * v * dv - us_scale * (s * du + u * ds));
+
+          // The gradient is too small to be useful at the bend of a heavy conic, but its middle is also there.
+          double distance = length(p, middle);
+          distance_to_middle = bl_min(distance_to_middle, distance);
+          if (gradient != 0.0) {
+            distance = bl_min(distance, error / gradient);
+          }
+          max_distance = bl_max(max_distance, distance);
+        }
+        return BL_SUCCESS;
+      });
+
+      EXPECT_EQ(result, BL_SUCCESS);
+      EXPECT_EQ(last, conic[2]);
+      EXPECT_LE(max_distance, 2.0 * kTolerance).message("Distance %g, weight %g", max_distance, w);
+
+      // Conics that are halved go exactly through their middle, so the bend isn't cut off.
+      if (w > kMaxLightConicWeight) {
+        EXPECT_LE(distance_to_middle, kTolerance).message("Distance %g to the middle, weight %g", distance_to_middle, w);
+      }
+    }
+  }
+}
+
 } // {bl::Geometry::Tests}
 
 #endif // BL_TEST

@@ -1636,6 +1636,26 @@ static BL_INLINE BLPoint* split_conic_to_spline(const BLPoint p[3], double w, BL
   return out;
 }
 
+//! Conics with a larger weight are halved by `approximate_conic_with_quads()`, as equal steps would miss their sharp bend.
+static constexpr double kMaxLightConicWeight = 2.0;
+
+//! The weight of both halves of a conic is `sqrt((1 + w) / 2)`, so even the largest finite one is light after this many.
+static constexpr uint32_t kMaxConicHalvings = 10;
+
+//! Tests whether the control point of a conic is at most `max_distance` away from the line between its end points. The
+//! conic is inside of its control polygon, so then it's that close to the line as well, whatever its weight is.
+static BL_INLINE bool is_conic_flat(ConicRef curve, double max_distance) noexcept {
+  BLPoint line = curve[2] - curve[0];
+  BLPoint v = curve[1] - curve[0];
+
+  double length_sq = magnitude_squared(line);
+  if (length_sq != 0.0) {
+    v -= line * bl_clamp(dot(v, line) / length_sq, 0.0, 1.0);
+  }
+
+  return magnitude_squared(v) <= Math::square(max_distance);
+}
+
 //! Approximates a conic `curve` by a quad spline, invoking `callback` for each emitted quad.
 //!
 //! The conic is split repeatedly and the weight of each sufficiently-flat sub-conic is dropped, so its
@@ -1644,8 +1664,10 @@ static BL_INLINE BLPoint* split_conic_to_spline(const BLPoint p[3], double w, BL
 //! that cubic with quads (which stacks two approximations), this operates on the conic directly and so
 //! avoids the extra error of the intermediate cubic. A conic with `w == 1` is already a quad and is emitted
 //! as a single quad.
+//!
+//! The step is constant, so this is only accurate if the weight is at most `kMaxLightConicWeight`.
 template<typename Callback>
-static BL_INLINE BLResult approximate_conic_with_quads(ConicRef curve, double simplify_tolerance, const Callback& callback) noexcept {
+static BL_INLINE BLResult approximate_light_conic_with_quads(ConicRef curve, double simplify_tolerance, const Callback& callback) noexcept {
   double w = curve.w;
   BLPoint v = (curve[2] - curve[1]) - (curve[1] - curve[0]);
 
@@ -1672,6 +1694,36 @@ static BL_INLINE BLResult approximate_conic_with_quads(ConicRef curve, double si
   // The remaining sub-conic is flat enough - emit it as a single quad (weight dropped).
   BLPoint quad[3] = { c0[0], c0[1], c0[2] };
   return callback(quad_ref(quad));
+}
+
+//! Approximates a conic `curve` of any positive and finite weight by a quad spline that stays within about
+//! `simplify_tolerance`, invoking `callback` for each emitted quad.
+//!
+//! Heavy conics are halved until they are light or flat. Unlike splitting at any other parameter, this can't overflow.
+template<typename Callback>
+static BL_INLINE BLResult approximate_conic_with_quads(ConicRef curve, double simplify_tolerance, const Callback& callback) noexcept {
+  Conic<BLPoint> pending[kMaxConicHalvings];
+  uint32_t pending_count = 0;
+
+  Conic<BLPoint> conic(curve[0], curve[1], curve[2], curve.w);
+  for (;;) {
+    if (conic.w > kMaxLightConicWeight) {
+      if (is_conic_flat(conic_ref(conic), simplify_tolerance)) {
+        // Close to a line, so the weight can be dropped.
+        conic.w = 1.0;
+      }
+      else if (pending_count < kMaxConicHalvings) {
+        conic_split(conic_ref(conic), conic_out(conic), conic_out(pending[pending_count++]));
+        continue;
+      }
+    }
+
+    BL_PROPAGATE(approximate_light_conic_with_quads(conic_ref(conic), simplify_tolerance, callback));
+    if (pending_count == 0) {
+      return BL_SUCCESS;
+    }
+    conic = pending[--pending_count];
+  }
 }
 
 static constexpr uint32_t kMaxConicQuadDepth = 5;
