@@ -178,6 +178,8 @@ BL_DEFINE_ENUM(BLObjectType) {
   BL_OBJECT_TYPE_PATH_D = 34,
   //! Object is \ref BLStrokeOptions.
   BL_OBJECT_TYPE_STROKE_OPTIONS = 36,
+  //! Object is \ref BLPathOnPath.
+  BL_OBJECT_TYPE_PATH_ON_PATH = 37,
 
   //! Object is \ref BLImage.
   BL_OBJECT_TYPE_IMAGE = 39,
@@ -219,9 +221,6 @@ BL_DEFINE_ENUM(BLObjectType) {
 
   //! Object is \ref BLContext.
   BL_OBJECT_TYPE_CONTEXT = 64,
-
-  //! Reserved for path effects.
-  BL_OBJECT_TYPE_PATH_EFFECT = 65,
 
   //! Object is \ref BLImageCodec.
   BL_OBJECT_TYPE_IMAGE_CODEC = 66,
@@ -484,6 +483,8 @@ union BL_ALIGN_TYPE(BLObjectDetail, 16) {
   [[nodiscard]] BL_INLINE_CONSTEXPR bool is_path() const noexcept { return type() == BL_OBJECT_TYPE_PATH_D; }
   //! Tests whether the object detail represents `BLStrokeOptions`.
   [[nodiscard]] BL_INLINE_CONSTEXPR bool is_stroke_options() const noexcept { return type() == BL_OBJECT_TYPE_STROKE_OPTIONS; }
+  //! Tests whether the object detail represents `BLPathOnPath`.
+  [[nodiscard]] BL_INLINE_CONSTEXPR bool is_path_on_path() const noexcept { return type() == BL_OBJECT_TYPE_PATH_ON_PATH; }
 
   //! Tests whether the object detail represents `BLImage`.
   [[nodiscard]] BL_INLINE_CONSTEXPR bool is_image() const noexcept { return type() == BL_OBJECT_TYPE_IMAGE; }
@@ -522,8 +523,6 @@ union BL_ALIGN_TYPE(BLObjectDetail, 16) {
 
   //! Tests whether the object detail represents `BLContext`.
   [[nodiscard]] BL_INLINE_CONSTEXPR bool is_context() const noexcept { return type() == BL_OBJECT_TYPE_CONTEXT; }
-  //! Tests for the reserved `BL_OBJECT_TYPE_PATH_EFFECT` tag.
-  [[nodiscard]] BL_INLINE_CONSTEXPR bool is_path_effect() const noexcept { return type() == BL_OBJECT_TYPE_PATH_EFFECT; }
   //! Tests whether the object detail represents `BLImageCodec`.
   [[nodiscard]] BL_INLINE_CONSTEXPR bool is_image_codec() const noexcept { return type() == BL_OBJECT_TYPE_IMAGE_CODEC; }
   //! Tests whether the object detail represents `BLImageDecoder`.

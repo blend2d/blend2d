@@ -893,6 +893,11 @@ static BLResult png_decoder_read_fctl(PngDecoderImpl* impl, size_t chunk_offset,
     impl->first_fctl_offset = chunk_offset;
   }
 
+  // APNG treats PREVIOUS disposal on the first frame as BACKGROUND.
+  if (chunk_offset == impl->first_fctl_offset && dispose_op == kAPNGDisposeOpPrevious) {
+    dispose_op = kAPNGDisposeOpBackground;
+  }
+
   impl->prev_ctrl = impl->frame_ctrl;
   impl->frame_ctrl.sequence_number = n;
   impl->frame_ctrl.w = w;
@@ -1494,6 +1499,9 @@ static BLResult png_decoder_read_pixel_data(PngDecoderImpl* impl, BLImage* image
 
       case kAPNGDisposeOpPrevious: {
         const uint8_t* saved_pixels = static_cast<const uint8_t*>(impl->previous_pixel_buffer.get());
+        if (BL_UNLIKELY(saved_pixels == nullptr)) {
+          return bl_make_error(BL_ERROR_INVALID_STATE);
+        }
 
         png_copy_pixels(
           dst_pixels + intptr_t(impl->prev_ctrl.y) * dst_stride + intptr_t(impl->prev_ctrl.x * bpp),

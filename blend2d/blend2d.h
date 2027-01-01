@@ -69,6 +69,7 @@
 #include <blend2d/core/object.h>
 #include <blend2d/core/object_layer.h>
 #include <blend2d/core/path.h>
+#include <blend2d/core/path_on_path.h>
 #include <blend2d/core/pattern.h>
 #include <blend2d/core/pixel_converter.h>
 #include <blend2d/core/random.h>

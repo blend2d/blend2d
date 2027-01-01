@@ -1705,6 +1705,313 @@ public:
   }
 };
 
+// PathOnPathDemo
+// ==============
+//
+// Lays shaped text onto an editable spine using BLPathOnPath. The text is shaped
+// into glyph-run outlines with the baseline at y=0. The baseline follows the
+// spine by arc length and the glyph outlines follow the spine normal.
+//
+// A bundled font (ABeeZee-Regular.ttf, copied next to the executable) is loaded
+// by default so the card shows something on first paint.
+class PathOnPathDemo : public DemoCard {
+  Q_OBJECT
+
+public:
+  // Preset shapes offered for the spine the text is laid onto.
+  enum SpineShape : int {
+    kSpineWave = 0,
+    kSpineSCurve,
+    kSpineCircle,
+    kSpineLines,
+    kSpineGap
+  };
+
+  QLineEdit* _font_path {};
+  QPushButton* _font_button {};
+  QLineEdit* _text {};
+  QSlider* _size_slider {};
+  QComboBox* _spine_select {};
+  QCheckBox* _show_spine_check {};
+  QCheckBox* _flat_corners_check {};
+  QCheckBox* _clip_source_check {};
+  QDoubleSpinBox* _simplify_tolerance_spin {};
+  QDoubleSpinBox* _subdivision_angle_spin {};
+
+  // Loaded font face, the shaped text outlines (baseline at y=0, rebuilt lazily),
+  // and the editable spine the text is laid onto.
+  BLFontFace _face;
+  BLPath _text_path;
+  BLPath _spine;
+  BLPathOnPath _layout;
+  bl::DemoUtils::PathEditView _edit;
+
+  bool _rebuild_text = true;
+  bool _rebuild_spine = true;
+  bool _rebuild_layout = true;
+  bool _show_spine = true;
+
+  PathOnPathDemo() {
+    _font_path = new QLineEdit();
+    _font_button = new QPushButton("Select...");
+
+    _text = new QLineEdit();
+    _text->setText(QStringLiteral("Path on a path demo"));
+
+    _size_slider = new QSlider(Qt::Horizontal);
+    _size_slider->setRange(16, 160);
+    _size_slider->setSliderPosition(64);
+
+    _spine_select = new QComboBox();
+    _spine_select->addItem("Wave", QVariant(int(kSpineWave)));
+    _spine_select->addItem("S-Curve", QVariant(int(kSpineSCurve)));
+    _spine_select->addItem("Circle", QVariant(int(kSpineCircle)));
+    _spine_select->addItem("Lines", QVariant(int(kSpineLines)));
+    _spine_select->addItem("Gap", QVariant(int(kSpineGap)));
+
+    _show_spine_check = new QCheckBox("Show spine");
+    _show_spine_check->setChecked(_show_spine);
+    _flat_corners_check = new QCheckBox("Flat corners");
+    _clip_source_check = new QCheckBox("Clip at ends");
+
+    _simplify_tolerance_spin = new QDoubleSpinBox();
+    _simplify_tolerance_spin->setDecimals(3);
+    _simplify_tolerance_spin->setRange(0.001, 10.0);
+    _simplify_tolerance_spin->setSingleStep(0.01);
+    _simplify_tolerance_spin->setValue(double(bl_default_approximation_options.simplify_tolerance));
+
+    _subdivision_angle_spin = new QDoubleSpinBox();
+    _subdivision_angle_spin->setDecimals(1);
+    _subdivision_angle_spin->setRange(1.0, 89.0);
+    _subdivision_angle_spin->setValue(std::atan(double(bl_default_approximation_options.offset_parameter)) * (180.0 / kPI));
+    _subdivision_angle_spin->setSuffix(QStringLiteral("°"));
+
+    _controls->addWidget(new QLabel("Font:"), 0, 0, Qt::AlignRight);
+    _controls->addWidget(_font_path, 0, 1, 1, 4);
+    _controls->addWidget(_font_button, 0, 5);
+
+    _controls->addWidget(new QLabel("Text:"), 1, 0, Qt::AlignRight);
+    _controls->addWidget(_text, 1, 1, 1, 4);
+    _controls->addWidget(_show_spine_check, 1, 5);
+
+    _controls->addWidget(new QLabel("Size:"), 2, 0, Qt::AlignRight);
+    _controls->addWidget(_size_slider, 2, 1, 1, 4);
+
+    _controls->addWidget(new QLabel("Shape:"), 3, 0, Qt::AlignRight);
+    _controls->addWidget(_spine_select, 3, 1, 1, 3);
+    _controls->addWidget(_flat_corners_check, 2, 5);
+    _controls->addWidget(_clip_source_check, 3, 5);
+
+    _controls->addWidget(new QLabel("Simplify tolerance:"), 4, 0, Qt::AlignRight);
+    _controls->addWidget(_simplify_tolerance_spin, 4, 1);
+    _controls->addWidget(new QLabel("Subdivision angle:"), 4, 2, Qt::AlignRight);
+    _controls->addWidget(_subdivision_angle_spin, 4, 3);
+
+    _controls->setColumnStretch(1, 1);
+
+    connect(_font_button, &QPushButton::clicked, this, [this]() { select_font(); });
+    connect(_font_path, &QLineEdit::textChanged, this, [this](const QString&) {
+      reload_font();
+      _rebuild_text = true;
+      _canvas.update_canvas();
+    });
+    connect(_text, &QLineEdit::textChanged, this, [this](const QString&) {
+      _rebuild_text = true;
+      _canvas.update_canvas();
+    });
+    connect(_size_slider, &QSlider::valueChanged, this, [this](int) {
+      _rebuild_text = true;
+      _canvas.update_canvas();
+    });
+    connect(_spine_select, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+      // Switching preset discards the current (possibly dragged) spine and rebuilds
+      // it on the next paint; drop stale editing state so no old vertex stays hot.
+      _rebuild_spine = true;
+      _edit.reset();
+      _canvas.update_canvas();
+    });
+    connect(_show_spine_check, &QCheckBox::toggled, this, [this](bool checked) {
+      _show_spine = checked;
+      _canvas.update_canvas();
+    });
+    connect(_flat_corners_check, &QCheckBox::toggled, this, [this](bool) { _canvas.update_canvas(); });
+    connect(_clip_source_check, &QCheckBox::toggled, this, [this](bool) { _canvas.update_canvas(); });
+    auto update_approximation = [this](double) {
+      _rebuild_layout = true;
+      _canvas.update_canvas();
+    };
+    connect(_simplify_tolerance_spin, &QDoubleSpinBox::valueChanged, this, update_approximation);
+    connect(_subdivision_angle_spin, &QDoubleSpinBox::valueChanged, this, update_approximation);
+
+    // Loads the bundled font (fires the textChanged handler above, which reloads
+    // the face and marks the text outlines for a rebuild).
+    _font_path->setText(QStringLiteral("ABeeZee-Regular.ttf"));
+  }
+
+  void select_font() {
+    QString file_name = _font_path->text();
+    QFileDialog dialog(this);
+
+    if (!file_name.isEmpty())
+      dialog.setDirectory(QFileInfo(file_name).absoluteDir().path());
+
+    dialog.setAcceptMode(QFileDialog::AcceptOpen);
+    dialog.setFileMode(QFileDialog::ExistingFile);
+    dialog.setNameFilter(QStringLiteral("Font File (*.ttf *.otf)"));
+    dialog.setViewMode(QFileDialog::Detail);
+
+    if (dialog.exec() == QDialog::Accepted) {
+      _font_path->setText(dialog.selectedFiles()[0]);
+    }
+  }
+
+  void reload_font() {
+    _face.reset();
+    QByteArray path_utf8 = _font_path->text().toUtf8();
+    _face.create_from_file(path_utf8.constData());
+  }
+
+  // Shapes the text with the loaded face and extracts glyph-run outlines. The
+  // outlines keep their natural metrics (baseline at y=0, pen starting at x=0) so
+  // the source X coordinate maps directly to arc length along the spine.
+  void ensure_text() {
+    if (!_rebuild_text)
+      return;
+    _rebuild_text = false;
+
+    _text_path.reset();
+    if (!_face.is_valid() || _text->text().isEmpty())
+      return;
+
+    BLFont font;
+    font.create_from_face(_face, float(_size_slider->value()));
+
+    BLGlyphBuffer gb;
+    QString text = _text->text();
+    gb.set_utf16_text(reinterpret_cast<const uint16_t*>(text.constData()), size_t(text.length()));
+    font.shape(gb);
+
+    BLPath path;
+    if (font.get_glyph_run_outlines(gb.glyph_run(), path) == BL_SUCCESS)
+      _text_path = path;
+  }
+
+  // Rebuilds the spine from the selected preset. This runs on the first paint and
+  // whenever the shape combo changes; dragging a control point edits the current
+  // spine in place and is preserved until the next rebuild.
+  void ensure_spine() {
+    if (!_rebuild_spine)
+      return;
+    _rebuild_spine = false;
+    build_spine(_spine_select->currentData().toInt());
+  }
+
+  // Constructs one of the preset spines across the canvas. All shapes run left to
+  // right (except Circle, which loops) so the text baseline follows by arc length.
+  void build_spine(int shape) {
+    _spine.reset();
+
+    double w = double(_canvas.image_width());
+    double h = double(_canvas.image_height());
+    double margin = 60.0;
+
+    switch (shape) {
+      default:
+      case kSpineWave:
+        _spine.move_to(margin, h * 0.62);
+        _spine.cubic_to(w * 0.32, h * 0.18, w * 0.66, h * 0.95, w - margin, h * 0.5);
+        break;
+
+      case kSpineSCurve:
+        _spine.move_to(margin, h * 0.78);
+        _spine.cubic_to(w * 0.42, h * 0.78, w * 0.30, h * 0.50, w * 0.50, h * 0.50);
+        _spine.cubic_to(w * 0.70, h * 0.50, w * 0.58, h * 0.22, w - margin, h * 0.22);
+        break;
+
+      case kSpineCircle: {
+        double cx = w * 0.5;
+        double cy = h * 0.5;
+        double r = std::max(std::min(w, h) * 0.36, 1.0);
+        BLPoint radius(r, r);
+        // Start at the top and travel clockwise so the text over the top is upright.
+        _spine.move_to(cx, cy - r);
+        _spine.elliptic_arc_to(radius, 0.0, false, true, BLPoint(cx, cy + r));
+        _spine.elliptic_arc_to(radius, 0.0, false, true, BLPoint(cx, cy - r));
+        break;
+      }
+
+      case kSpineLines:
+        _spine.move_to(margin, h * 0.4);
+        _spine.line_to(w - margin * 2, h * 0.4);
+        _spine.line_to(w - margin, h * 0.6);
+        _spine.line_to(w - margin * 2, h * 0.8);
+        _spine.line_to(margin, h * 0.8);
+        break;
+
+      case kSpineGap:
+        _spine.move_to(margin, h * 0.42);
+        _spine.line_to(w * 0.32, h * 0.42);
+        _spine.move_to(w * 0.42, h * 0.66);
+        _spine.quad_to(w * 0.65, h * 0.66, w - margin, h * 0.48);
+        break;
+    }
+  }
+
+  QString name() const override {
+    return QStringLiteral("Paths - Path on Path");
+  }
+
+  QString status() const override {
+    if (!_face.is_valid()) {
+      return QStringLiteral("No font loaded - use 'Select...' to load a .ttf/.otf file");
+    }
+    return fmt("Font=%s | Size=%d", _face.family_name().data(), _size_slider->value());
+  }
+
+  void on_render(BLContext& ctx) override {
+    ensure_spine();
+    ensure_text();
+
+    ctx.fill_all(BLRgba32(0xFF000000u));
+
+    if (_rebuild_layout || !_layout.spine().equals(_spine)) {
+      BLApproximationOptions options = bl_default_approximation_options;
+      options.simplify_tolerance = float(_simplify_tolerance_spin->value());
+      options.offset_parameter = float(std::tan(_subdivision_angle_spin->value() * (kPI / 180.0)));
+      if (_layout.create(_spine, options) != BL_SUCCESS) {
+        return;
+      }
+      _rebuild_layout = false;
+    }
+
+    BLPathOnPathFlags flags = BL_PATH_ON_PATH_NO_FLAGS;
+    if (_flat_corners_check->isChecked())
+      flags |= BL_PATH_ON_PATH_FLAT_CORNERS;
+    if (_clip_source_check->isChecked())
+      flags |= BL_PATH_ON_PATH_CLIP_SOURCE;
+
+    BLPath out;
+    if (_layout.apply(out, _text_path, BLPoint{}, flags) == BL_SUCCESS) {
+      ctx.fill_path(out, BLRgba32(0xFF0188FFu));
+      ctx.set_stroke_width(1.0f);
+      ctx.stroke_path(out, BLRgba32(0xFF71B8FFu));
+    }
+
+    // The spine and its draggable control points on top.
+    if (_show_spine) {
+      ctx.set_stroke_width(1.5f);
+      ctx.stroke_path(_spine, BLRgba32(0x50FFFFFFu));
+      bl::DemoUtils::render_path_vertices(
+        ctx, _spine, 4.5, _edit.closest_vertex(), BLRgba32(0xFF8794A3u), BLRgba32(0xFFFFFFFFu));
+    }
+  }
+
+  void on_mouse(QMouseEvent* event) override {
+    if (_edit.handle_event(_spine, event, double(devicePixelRatioF()))) {
+      _canvas.update_canvas();
+    }
+  }
+};
 
 // AppWindow
 // =========
@@ -1823,6 +2130,7 @@ public:
     add_demo(new FitToDemo());
     add_demo(new HitTestDemo());
     add_demo(new StrokeDemo());
+    add_demo(new PathOnPathDemo());
 
     connect(_nav, &QListWidget::currentRowChanged, this, [this](int row) {
       if (row >= 0) {

@@ -76,7 +76,7 @@ TEST_CASE(geometry_intersect_quad_line_two_crossings) {
   CurveIntersectionResult r;
   quad_line_intersect(quad_ref(pts), BLPoint(-1.0, 0.5), BLPoint(3.0, 0.5), false, r);
 
-  EXPECT_EQ(r.overlap_count, 0u);
+  EXPECT_EQ(r.overlaps.size(), 0u);
   EXPECT_EQ(r.hits.size(), size_t(2));
 
   double t_lo = (2.0 - Math::sqrt(2.0)) / 4.0;
@@ -125,7 +125,7 @@ TEST_CASE(geometry_intersect_quad_line_none) {
   CurveIntersectionResult r;
   quad_line_intersect(quad, BLPoint(-1.0, 5.0), BLPoint(3.0, 5.0), false, r);
 
-  EXPECT_EQ(r.overlap_count, 0u);
+  EXPECT_EQ(r.overlaps.size(), 0u);
   EXPECT_EQ(r.hits.size(), size_t(0));
 }
 
@@ -147,6 +147,14 @@ TEST_CASE(geometry_intersect_quad_line_segment_vs_infinite) {
   CurveIntersectionResult r_inf;
   quad_line_intersect(quad, l0, l1, false, r_inf);
   EXPECT_EQ(r_inf.hits.size(), size_t(2));
+  EXPECT_EQ(r_inf.hits[1].kind, IntersectionKind::kCross);
+  EXPECT_GT(r_inf.hits[1].t1, 1.0);
+  EXPECT_EQ(r_inf.hits[1].t1, r_inf.hits[1].point.x);
+
+  double ts[2], ss[2];
+  EXPECT_EQ(quad_line_intersect_params(quad, l1, l0, false, ts, ss), size_t(2));
+  EXPECT_LE(bl_abs(ss[1] - (1.0 - r_inf.hits[1].t1)), 1e-12);
+  EXPECT_EQ(ts[1], r_inf.hits[1].t0);
 
   CurveIntersectionResult r_seg;
   quad_line_intersect(quad, l0, l1, true, r_seg);
@@ -154,6 +162,18 @@ TEST_CASE(geometry_intersect_quad_line_segment_vs_infinite) {
 
   // The single segment hit must be the left crossing (x ~= 0.2929).
   EXPECT_LE(bl_abs(r_seg.hits[0].point.x - (1.0 - Math::sqrt(2.0) / 2.0)), 1e-9);
+
+  // The defining points are endpoints only when the line is a segment.
+  Quad vertical(1, 0, 1, 1, 1, 2);
+  quad_line_intersect(vertical, BLPoint(0, 1), BLPoint(1, 1), false, r_inf);
+  quad_line_intersect(vertical, BLPoint(0, 1), BLPoint(1, 1), true, r_seg);
+  EXPECT_EQ(r_inf.hits[0].kind, IntersectionKind::kCross);
+  EXPECT_EQ(r_seg.hits[0].kind, IntersectionKind::kEndpoint);
+
+  quad_line_intersect(vertical, BLPoint(1e12, 1), BLPoint(1e12 + 1, 1), false, r_inf);
+  EXPECT_EQ(r_inf.hits.size(), 1u);
+  EXPECT_EQ(r_inf.hits[0].kind, IntersectionKind::kCross);
+  EXPECT_EQ(r_inf.hits[0].t1, 1.0 - 1e12);
 }
 
 // Quad/Line - Endpoint Contact
@@ -221,11 +241,44 @@ TEST_CASE(geometry_intersect_quad_line_overlap) {
   CurveIntersectionResult r;
   quad_line_intersect(quad, BLPoint(-1.0, 0.0), BLPoint(3.0, 0.0), false, r);
 
-  EXPECT_EQ(r.overlap_count, 1u);
+  EXPECT_EQ(r.overlaps.size(), 1u);
   EXPECT_EQ(r.hits.size(), size_t(0));
-  EXPECT_LE(bl_abs(r.overlap.t0_min - 0.0), 1e-9);
-  EXPECT_LE(bl_abs(r.overlap.t0_max - 1.0), 1e-9);
-  EXPECT_FALSE(r.overlap.opposite);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_min - 0.0), 1e-9);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_max - 1.0), 1e-9);
+  EXPECT_FALSE(r.overlaps[0].opposite);
+}
+
+TEST_CASE(geometry_intersect_quad_line_clipped_overlap) {
+  CurveIntersectionResult r;
+  Quad square(0, 0, 0, 0, 4, 0);
+  // x(t) = 4*t^2 enters the segment at t = 1/2.
+  quad_line_intersect(square, BLPoint(4, 0), BLPoint(1, 0), true, r);
+  EXPECT_EQ(r.overlaps.size(), 1u);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_min - 0.5), 1e-12);
+  EXPECT_EQ(r.overlaps[0].t0_max, 1.0);
+  EXPECT_TRUE(r.overlaps[0].opposite);
+
+  quad_line_intersect(square, BLPoint(1, 0), BLPoint(2, 0), false, r);
+  EXPECT_EQ(r.overlaps.size(), 1u);
+  EXPECT_EQ(r.overlaps[0].t1_min, -1.0);
+  EXPECT_EQ(r.overlaps[0].t1_max, 3.0);
+
+  // x(t) = 8*t*(1-t) traverses [1.5, 2] once in each direction.
+  Quad reversal(0, 0, 4, 0, 0, 0);
+  quad_line_intersect(reversal, BLPoint(1.5, 0), BLPoint(3, 0), true, r);
+  EXPECT_EQ(r.overlaps.size(), 2u);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_min - 0.25), 1e-12);
+  EXPECT_EQ(r.overlaps[0].t0_max, 0.5);
+  EXPECT_EQ(r.overlaps[1].t0_min, 0.5);
+  EXPECT_LE(bl_abs(r.overlaps[1].t0_max - 0.75), 1e-12);
+  EXPECT_FALSE(r.overlaps[0].opposite);
+  EXPECT_TRUE(r.overlaps[1].opposite);
+
+  quad_line_intersect(reversal, BLPoint(2, 0), BLPoint(3, 0), true, r);
+  EXPECT_TRUE(r.overlaps.is_empty());
+  EXPECT_EQ(r.hits.size(), 1u);
+  EXPECT_EQ(r.hits[0].t0, 0.5);
+  EXPECT_EQ(r.hits[0].kind, IntersectionKind::kEndpoint);
 }
 
 // Quad/Quad - Two Crossings
@@ -244,7 +297,7 @@ TEST_CASE(geometry_intersect_quad_quad_two_crossings) {
   CurveIntersectionResult r;
   quad_quad_intersect(a, b, r);
 
-  EXPECT_EQ(r.overlap_count, 0u);
+  EXPECT_EQ(r.overlaps.size(), 0u);
   EXPECT_EQ(r.hits.size(), size_t(2));
 
   for (size_t i = 0; i < r.hits.size(); i++) {
@@ -270,7 +323,7 @@ TEST_CASE(geometry_intersect_quad_quad_tangent) {
   CurveIntersectionResult r;
   quad_quad_intersect(a, b, r);
 
-  EXPECT_EQ(r.overlap_count, 0u);
+  EXPECT_EQ(r.overlaps.size(), 0u);
   EXPECT_EQ(r.hits.size(), size_t(1));
   EXPECT_LE(bl_abs(r.hits[0].point.x - 1.0), 1e-5);
   EXPECT_LE(bl_abs(r.hits[0].point.y - 1.0), 1e-5);
@@ -290,7 +343,7 @@ TEST_CASE(geometry_intersect_quad_quad_disjoint) {
   CurveIntersectionResult r;
   quad_quad_intersect(a, b, r);
 
-  EXPECT_EQ(r.overlap_count, 0u);
+  EXPECT_EQ(r.overlaps.size(), 0u);
   EXPECT_EQ(r.hits.size(), size_t(0));
 }
 
@@ -316,13 +369,74 @@ TEST_CASE(geometry_intersect_quad_quad_overlap) {
   CurveIntersectionResult r;
   quad_quad_intersect(a, b, r);
 
-  EXPECT_EQ(r.overlap_count, 1u);
+  EXPECT_EQ(r.overlaps.size(), 1u);
   EXPECT_EQ(r.hits.size(), size_t(0));
 
   // master 0.4 -> a-local (0.4 - 0.1) / 0.6 = 0.5; master 0.7 -> 1.0.
-  EXPECT_LE(bl_abs(r.overlap.t0_min - 0.5), 1e-6);
-  EXPECT_LE(bl_abs(r.overlap.t0_max - 1.0), 1e-6);
-  EXPECT_FALSE(r.overlap.opposite);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_min - 0.5), 1e-6);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_max - 1.0), 1e-6);
+  EXPECT_LE(bl_abs(r.overlaps[0].t1_min), 1e-12);
+  EXPECT_LE(bl_abs(r.overlaps[0].t1_max - 0.3 / 0.55), 1e-12);
+  EXPECT_FALSE(r.overlaps[0].opposite);
+
+  Quad reversed(b[2], b[1], b[0]);
+  quad_quad_intersect(reversed, a, r);
+  EXPECT_EQ(r.overlaps.size(), 1u);
+  EXPECT_TRUE(r.overlaps[0].opposite);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_min - 0.25 / 0.55), 1e-12);
+  EXPECT_LE(bl_abs(r.overlaps[0].t0_max - 1.0), 1e-12);
+  EXPECT_LE(bl_abs(r.overlaps[0].t1_min - 0.5), 1e-12);
+  EXPECT_LE(bl_abs(r.overlaps[0].t1_max - 1.0), 1e-12);
+
+  quad_split_between(fr, quad_out(b_pts), 0.8, 1.0);
+  quad_quad_intersect(a, b, r);
+  EXPECT_TRUE(r.overlaps.is_empty());
+  EXPECT_TRUE(r.hits.is_empty());
+
+  quad_split_between(fr, quad_out(b_pts), 0.7, 1.0);
+  quad_quad_intersect(a, b, r);
+  EXPECT_TRUE(r.overlaps.is_empty());
+  EXPECT_EQ(r.hits.size(), 1u);
+  EXPECT_EQ(r.hits[0].kind, IntersectionKind::kEndpoint);
+  EXPECT_LE(bl_abs(r.hits[0].t0 - 1.0), 1e-12);
+  EXPECT_LE(bl_abs(r.hits[0].t1), 1e-12);
+}
+
+TEST_CASE(geometry_intersect_quad_quad_three_contacts) {
+  // B(0), B(1/2) and B(1) all lie on y = x^2, but the rest of B does not.
+  Quad a(0, 0, 0.5, 0, 1, 1);
+  Quad b(0, 0, 0, -0.375, 1, 1);
+  CurveIntersectionResult r;
+  quad_quad_intersect(a, b, r);
+  EXPECT_TRUE(r.overlaps.is_empty());
+  EXPECT_EQ(r.hits.size(), 3u);
+  for (size_t i = 0; i < r.hits.size(); i++) {
+    EXPECT_LE(length(quad_evaluate_precise(a, r.hits[i].t0), quad_evaluate_precise(b, r.hits[i].t1)), 1e-8);
+  }
+}
+
+TEST_CASE(geometry_intersect_quad_quad_degenerate) {
+  Quad line(0, 0, 0, 0, 4, 0);
+  Quad diagonal(0, -1, 1, 0, 2, 1);
+  CurveIntersectionResult r;
+  quad_quad_intersect(line, diagonal, r);
+  EXPECT_TRUE(r.overlaps.is_empty());
+  EXPECT_EQ(r.hits.size(), 1u);
+  EXPECT_EQ(r.hits[0].t0, 0.5);
+  EXPECT_EQ(r.hits[0].t1, 0.5);
+  EXPECT_EQ(r.hits[0].kind, IntersectionKind::kCross);
+
+  Quad reversal(0, 0, 4, 0, 0, 0);
+  quad_quad_intersect(reversal, reversal, r);
+  EXPECT_EQ(r.overlaps.size(), 4u);
+  EXPECT_TRUE(r.hits.is_empty());
+
+  Quad point(1.5, 0, 1.5, 0, 1.5, 0);
+  quad_quad_intersect(point, reversal, r);
+  EXPECT_TRUE(r.overlaps.is_empty());
+  EXPECT_EQ(r.hits.size(), 2u);
+  EXPECT_EQ(r.hits[0].t1, 0.25);
+  EXPECT_EQ(r.hits[1].t1, 0.75);
 }
 
 // Quad/Quad - Oracle Cross-Check

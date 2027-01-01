@@ -21,6 +21,7 @@
 #include <blend2d/core/string_p.h>
 #include <blend2d/core/stroke_options_p.h>
 #include <blend2d/core/var_p.h>
+#include <blend2d/geometry/size_table_p.h>
 #include <blend2d/geometry/stroke_p.h>
 #include <blend2d/pipeline/pipe_runtime_p.h>
 #include <blend2d/pixelops/scalar_p.h>
@@ -4271,6 +4272,40 @@ static BL_INLINE size_t calculate_zeroed_memory_size(uint32_t width, uint32_t he
   return axl::align_up(minimum_size + sizeof(BLBitWord) * 16, BL_CACHE_LINE_SIZE);
 }
 
+static BLResult prepare_target_image(RasterContextImpl* ctx_impl, BLImageCore* image) noexcept {
+  // Synchronous context copies immediately.
+  if (ctx_impl->is_sync() || !image->_d.is_ref_counted()) {
+    return bl_image_make_mutable(image, &ctx_impl->dst_data);
+  }
+
+  // Asynchronous context (mutable) - either setup mutable destinations or enqueue a copy-command.
+  ImagePrivateImpl* image_impl = ObjectLayer::get_impl(image);
+  if (!ObjectLayer::is_impl_mutable(image_impl)) {
+    BLImageCore target;
+    BL_PROPAGATE(bl_image_init_as(&target, image_impl->size.w, image_impl->size.h, BLFormat(image_impl->format)));
+
+    // The copy goes first so each band is initialized before its drawing commands run.
+    RenderCommandAppender& appender = ctx_impl->worker_mgr().command_appender();
+    BL_ASSERT(appender.is_empty());
+
+    appender.current_command()->init_copy_from(image_impl);
+    appender.init_quantized_y0(0);
+    appender.mark_fetch_data();
+    appender.advance();
+
+    // RAW assignment - `image` is replaced by `target` - `image` lives in command data and will be released with the batch.
+    image->_d = target._d;
+    image_impl = ObjectLayer::get_impl(&target);
+  }
+
+  ctx_impl->dst_data.pixel_data = image_impl->pixel_data;
+  ctx_impl->dst_data.stride = image_impl->stride;
+  ctx_impl->dst_data.size = image_impl->size;
+  ctx_impl->dst_data.format = image_impl->format;
+  ctx_impl->dst_data.flags = 0;
+  return BL_SUCCESS;
+}
+
 static BLResult attach(BLContextCore* self, RasterContextImpl* ctx_impl, BLImageCore* image, const BLContextCreateInfo* options) noexcept {
   BL_ASSERT(image != nullptr);
   BL_ASSERT(options != nullptr);
@@ -4369,8 +4404,8 @@ static BLResult attach(BLContextCore* self, RasterContextImpl* ctx_impl, BLImage
       }
     }
 
-    // Step 5: Make the destination image mutable.
-    result = bl_image_make_mutable(image, &ctx_impl->dst_data);
+    // Step 5: Prepare a mutable destination image.
+    result = prepare_target_image(ctx_impl, image);
     if (result != BL_SUCCESS) {
       break;
     }

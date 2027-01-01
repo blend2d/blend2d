@@ -225,6 +225,10 @@ set(BLEND2D_SRC_LIST
   blend2d/core/path_boolean_test.cpp
   blend2d/core/path_boolean_test_p.h
   blend2d/core/path_boolean_p.h
+  blend2d/core/path_on_path.cpp
+  blend2d/core/path_on_path_test.cpp
+  blend2d/core/path_on_path.h
+  blend2d/core/path_on_path_p.h
   blend2d/core/pattern.cpp
   blend2d/core/pattern_test.cpp
   blend2d/core/pattern.h
@@ -296,6 +300,7 @@ set(BLEND2D_SRC_LIST
   blend2d/codec/qoi_codec.cpp
   blend2d/codec/qoi_codec_p.h
   blend2d/codec/qoi_ops.cpp
+  blend2d/codec/qoi_ops_avx512_v2.cpp
   blend2d/codec/qoi_ops_p.h
 
   blend2d/compression/checksum.cpp
@@ -341,7 +346,6 @@ set(BLEND2D_SRC_LIST
   blend2d/geometry/stroke.cpp
   blend2d/geometry/stroke_test.cpp
   blend2d/geometry/stroke_p.h
-  blend2d/geometry/tolerance_p.h
 
   blend2d/opentype/ot_cff.cpp
   blend2d/opentype/ot_cff_test.cpp
@@ -805,7 +809,7 @@ if (BLEND2D_TARGET_ARCH MATCHES "^(X86|X86_64)$")
     set(BLEND2D_PRIVATE_CFLAGS_SSE4_2 -msse4.2 -mpclmul -mpopcnt)
     set(BLEND2D_PRIVATE_CFLAGS_AVX    -mavx    -mpclmul -mpopcnt)
     set(BLEND2D_PRIVATE_CFLAGS_AVX2   -mavx2   -mpclmul -mpopcnt -mlzcnt -mbmi -mbmi2 -mfma)
-    set(BLEND2D_PRIVATE_CFLAGS_AVX512 -mavx2   -mpclmul -mpopcnt -mlzcnt -mbmi -mbmi2 -mfma -mavx512f -mavx512bw -mavx512dq -mavx512cd -mavx512vl)
+    set(BLEND2D_PRIVATE_CFLAGS_AVX512 -mavx2   -mpclmul -mpopcnt -mlzcnt -mbmi -mbmi2 -mfma -mavx512f -mavx512bw -mavx512dq -mavx512cd -mavx512vl -O3)
     set(BLEND2D_PRIVATE_CFLAGS_AVX512_V2 ${BLEND2D_PRIVATE_CFLAGS_AVX512} -mavx512bitalg -mavx512ifma -mavx512vbmi -mavx512vbmi2 -mavx512vnni -mgfni)
   endif()
 

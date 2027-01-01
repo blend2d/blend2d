@@ -7,6 +7,7 @@
 
 #include <blend2d/axl/lookuptable_p.h>
 #include <blend2d/axl/math_p.h>
+#include <blend2d/axl/vecops_p.h>
 #include <blend2d/core/matrix_p.h>
 #include <blend2d/core/path_p.h>
 #include <blend2d/geometry/bezier_p.h>
@@ -32,17 +33,9 @@ static constexpr double kStrokeDegenerateFlatness = 1e-6;
 // Epsilon used to split quadratic bezier curves during offsetting.
 static constexpr double kQuadOffsetEpsilonT = 1e-5;
 
-// Minimum vertices that would be required for any join + additional line.
-//
-// Calculated from:
-//   JOIN:
-//     bevel: 1 vertex
-//     miter: 3 vertices
-//     round: 7 vertices (2 cubics at most)
-//   ADDITIONAL:
-//     end-point: 1 vertex
-//     line-to  : 1 vertex
-static constexpr size_t kStrokeMaxJoinDataSize = 9 * sizeof(BLPoint) + 9;
+// Maximum storage per side for a join and the following line. A round join needs at most two
+// conics. A clipped miter or an inner join, including the next endpoint, needs at most three lines.
+static constexpr size_t kStrokeMaxJoinDataSize = BLPath::ConicTo::kByteSize * 2u + BLPath::LineTo::kByteSize;
 
 // bl::Path - Stroke - Tables
 // ==========================
@@ -51,7 +44,7 @@ struct CapGeometryByteSizeGen {
   static constexpr uint8_t value(size_t cap) noexcept {
     return uint8_t(
       BLStrokeCap(cap) == BL_STROKE_CAP_SQUARE       ? BLPath::LineTo::kByteSize * 3u :
-      BLStrokeCap(cap) == BL_STROKE_CAP_ROUND        ? BLPath::LineTo::kByteSize * 0u + BLPath::ConicTo::kByteSize * 2u :
+      BLStrokeCap(cap) == BL_STROKE_CAP_ROUND        ? BLPath::ConicTo::kByteSize * 2u :
       BLStrokeCap(cap) == BL_STROKE_CAP_ROUND_REV    ? BLPath::LineTo::kByteSize * 2u + BLPath::ConicTo::kByteSize * 2u :
       BLStrokeCap(cap) == BL_STROKE_CAP_TRIANGLE     ? BLPath::LineTo::kByteSize * 2u :
       BLStrokeCap(cap) == BL_STROKE_CAP_TRIANGLE_REV ? BLPath::LineTo::kByteSize * 4u :
@@ -96,19 +89,12 @@ static BL_INLINE uint32_t miter_join_to_simple_join(uint32_t join_type) {
 }
 
 static BL_INLINE bool test_inner_join_intersection(const BLPoint& a0, const BLPoint& a1, const BLPoint& b0, const BLPoint& b1, const BLPoint& join) noexcept {
-  BLPoint min = bl_max(bl_min(a0, a1), bl_min(b0, b1));
-  BLPoint max = bl_min(bl_max(a0, a1), bl_max(b0, b1));
-
-  return axl::bool_and(join.x >= min.x, join.y >= min.y,
-                       join.x <= max.x, join.y <= max.y);
-}
-
-static BL_INLINE double conic_step_simplify_parameter(const BLPoint& v1, const BLPoint& v2, double w, double tolerance_mul_4) noexcept {
-  BLPoint v = v2 - v1;
-  double t = Math::madd(tolerance_mul_4, w, tolerance_mul_4);
-
-  // Smallest parameter step to satisfy tolerance condition.
-  return Math::pow(t / (bl_abs(w - 1.0) * magnitude(v)), 0.25);
+  // Keep the bounds packed even when Clang scalarizes the surrounding join and vertex stores.
+  Vec::f64x2 va0(a0.x, a0.y), va1(a1.x, a1.y);
+  Vec::f64x2 vb0(b0.x, b0.y), vb1(b1.x, b1.y);
+  Vec::f64x2 lo = Vec::max(Vec::min(va0, va1), Vec::min(vb0, vb1));
+  Vec::f64x2 hi = Vec::min(Vec::max(va0, va1), Vec::max(vb0, vb1));
+  return axl::bool_and(join.x >= lo.x, join.y >= lo.y, join.x <= hi.x, join.y <= hi.y);
 }
 
 static BL_INLINE bool test_collinear_normals(const BLPoint& n0, const BLPoint& n1) noexcept {
@@ -146,7 +132,6 @@ public:
 
   double _miter_limit;         // Miter limit possibly clamped to a safe range.
   double _miter_limit_sq;      // Miter limit squared.
-  double _simplify_tolerance_mul_4;
 
   SideData _side_data[2];      // A and B data (outer/inner side).
 
@@ -171,7 +156,6 @@ public:
       _input_vertex_count(input.vertex_count),
       _options(options),
       _approx(approx),
-      _simplify_tolerance_mul_4(double(approx.simplify_tolerance) * 4.0),
       _c_path(c),
       _join_type(options.join()) {
 
@@ -300,9 +284,6 @@ public:
         BLPoint v2; // Vector of `p2 - _p1` (if any).
         BLPoint n1; // Unit normal of `v1`.
 
-        Conic c0, c1;
-        double t;
-
         if (_input_iter.is_line_to()) {
           // Line command, collinear curve converted to line or close of the figure.
           p1 = _input_iter.vertex(0);
@@ -333,7 +314,7 @@ LineTo:
           for (;;) {
             BL_PROPAGATE(join_line_to(s, a_appender, b_appender, p1, n1));
 
-            if (!_input_iter.has_command()) {
+            if (!_input_iter.has_command() || !_input_iter.is_line_to()) {
               break;
             }
 
@@ -347,11 +328,6 @@ LineTo:
             }
 
             p1 = _input_iter.vertex(0);
-
-            if (!_input_iter.is_line_to()) {
-              break;
-            }
-
             v1 = p1 - s.p0;
             _input_iter.advance<BL_PATH_CMD_LINE>();
 
@@ -373,13 +349,11 @@ LineTo:
 
         if (_input_iter.is_quad_to()) {
           // Quadratic curve segment.
-          c0[0] = s.p0;
-          c0[1] =_input_iter.vertex(0);
-          c0[2] =_input_iter.vertex(1);
+          Quad q(s.p0, _input_iter.vertex(0), _input_iter.vertex(1));
           _input_iter.advance<BL_PATH_CMD_QUAD>();
 
-          v1 = c0[1] - c0[0];
-          v2 = c0[2] - c0[1];
+          v1 = q[1] - q[0];
+          v2 = q[2] - q[1];
 
           double v1_mag_sq = magnitude_squared(v1);
           double cm = cross(v2, v1);
@@ -389,72 +363,39 @@ LineTo:
 
           if (bl_abs(cm) <= kCurveCollinearityEpsilon) {
             if (dot(v1, v2) < 0.0) {
-              BL_PROPAGATE(offset_quad_degenerate(s, c0[0], c0[1], c0[2]));
+              BL_PROPAGATE(offset_quad_degenerate(s, q[0], q[1], q[2]));
               continue;
             }
-            p1 = c0[2];
+            p1 = q[2];
             goto LineTo;
           }
 
           // Very small curve segment => straight line.
           if (v1_mag_sq < kProcessingDistanceEpsilonSq || magnitude_squared(v2) < kProcessingDistanceEpsilonSq) {
-            p1 = c0[2];
+            p1 = q[2];
             goto LineTo;
           }
-          else {
-            t = 1.0;
-            goto OffsetQuad;
-          }
+
+          BL_PROPAGATE(is_open() ? join_curve(s, n1) : open_curve(s, n1));
+          BL_PROPAGATE(offset_quad(s, q));
+          continue;
         }
 
         if (_input_iter.is_conic_to()) {
-          c1.assign_curve(s.p0, _input_iter.vertex(0), _input_iter.vertex(1), _input_iter.weight());
+          Conic c(s.p0, _input_iter.vertex(0), _input_iter.vertex(1), _input_iter.weight());
           _input_iter.advance<BL_PATH_CMD_CONIC>();
 
-          v1 = c1[1] - c1[0];
-          v2 = c1[2] - c1[1];
+          v1 = c[1] - c[0];
+          v2 = c[2] - c[1];
 
           if (axl::bool_or(is_zero(v1), is_zero(v2))) {
-            p1 = c1[2];
+            p1 = c[2];
             goto LineTo;
           }
 
           n1 = normal(unit_vector(v1));
-          t = conic_step_simplify_parameter(v1, v2, c1.w, _simplify_tolerance_mul_4);
-
-          if (axl::bool_and(t >= Math::kCurveMinT, t <= Math::kCurveMaxT)) {
-            conic_split(c1, c0, c1, t);
-          }
-          else {
-            t = 1.0;
-            c0 = c1;
-          }
-
-OffsetQuad:
-          if (!is_open()) {
-            BL_PROPAGATE(open_curve(s, n1));
-          }
-          else {
-            BL_PROPAGATE(join_curve(s, n1));
-          }
-
-          for (;;) {
-            double new_t = t / (1.0 - t);
-            BL_PROPAGATE(offset_quad(s, quad_ref(c0.vtx)));
-
-            if (t >= 1.0) {
-              break;
-            }
-
-            if (axl::bool_and(new_t >= Math::kCurveMinT, new_t <= Math::kCurveMaxT)) {
-              t = new_t;
-              conic_split(c1, c0, c1, t);
-            }
-            else {
-              t = 1.0;
-              c0 = c1;
-            }
-          }
+          BL_PROPAGATE(is_open() ? join_curve(s, n1) : open_curve(s, n1));
+          BL_PROPAGATE(offset_conic(s, conic_ref(c)));
           continue;
         }
 
@@ -466,8 +407,6 @@ OffsetQuad:
           p[2] = _input_iter.vertex(1);
           p[3] = _input_iter.vertex(2);
           _input_iter.advance<BL_PATH_CMD_CUBIC>();
-
-          int cusp = 0;
 
           // Check if the curve is flat enough to be potentially degenerate.
           if (is_cubic_flat(cubic_ref(p), kStrokeDegenerateFlatness)) {
@@ -514,47 +453,54 @@ OffsetQuad:
               goto LineTo;
             }
           }
-          else {
-            double tc, tl;
-            get_cubic_inflection_parameter(cubic_ref(p), tc, tl);
 
-            if (tl == 0.0 && tc > 0.0 && tc < 1.0) {
-              cubic_split(cubic_ref(p), cubic_out(p), cubic_out(p + 3));
-              cusp = 1;
+          double t = cubic_parameter_at_cusp(cubic_ref(p));
+          if (t > 0.0) {
+            cubic_split(cubic_ref(p), cubic_out(p), cubic_out(p + 3), t);
+            // Keep both handles coincident with the cusp so rounding cannot introduce a false tangent.
+            p[2] = p[4] = p[3];
+          }
+
+          double tolerance = double(_approx.simplify_tolerance);
+          uint32_t count, next_count = 0;
+          BL_PROPAGATE(cubic_approximation_piece_count(cubic_ref(p), tolerance, count));
+          if (t > 0.0) {
+            BL_PROPAGATE(cubic_approximation_piece_count(cubic_ref(p + 3), tolerance, next_count));
+            if (count + next_count > kMaxCubicPieces) {
+              // The cubic coefficient scales with the cube of the parameter interval, so
+              // distribute pieces in proportion to its length, keeping at least one per side.
+              count = bl_clamp(uint32_t(t * double(kMaxCubicPieces) + 0.5), 1u, kMaxCubicPieces - 1u);
+              next_count = kMaxCubicPieces - count;
             }
           }
 
+          const BLPoint* part = p;
           for (;;) {
-            v1 = p[1] - s.p0;
+            v1 = part[1] - s.p0;
             if (is_zero(v1)) {
-              v1 = p[2] - s.p0;
+              v1 = part[2] - s.p0;
             }
             n1 = normal(unit_vector(v1));
 
             if (!is_open()) {
               BL_PROPAGATE(open_curve(s, n1));
             }
-            else if (cusp >= 0) {
+            else if (part == p) {
               BL_PROPAGATE(join_curve(s, n1));
             }
             else {
-              BL_PROPAGATE(join_cusp(s, n1));
+              join_cusp(s, n1);
             }
 
-            BL_PROPAGATE(offset_cubic(s, p));
-            if (cusp <= 0) {
+            BL_PROPAGATE(offset_cubic(s, part, count));
+            if (!next_count) {
               break;
             }
 
             BL_PROPAGATE(ensure_both(kStrokeMaxJoinDataSize));
-
-            // Second part of the cubic after the cusp. We assign `-1` to `cusp` so we can call `join_cusp()` later.
-            // This is a special join that we need in this case.
-            cusp = -1;
-            p[0] = p[3];
-            p[1] = p[4];
-            p[2] = p[5];
-            p[3] = p[6];
+            part = p + 3;
+            count = next_count;
+            next_count = 0;
           }
           continue;
         }
@@ -583,12 +529,22 @@ SmoothPolyTo:
         BL_PROPAGATE(smooth_poly_to(s, poly_pts, poly_size));
       }
 
-      // Don't emit anything if the figure has no points (and thus no direction).
       _input_iter.advance_vertex_and_control(0, size_t(is_closed()));
       if (!is_open()) {
-        a_out().done(a_path());
-        b_out().done(b_path());
-        continue;
+        // The dasher represents a point dash by a MOVE and a coincident LINE.
+        // Two round caps form a circle for any normal. Directional caps would
+        // require the source tangent, which a point dash doesn't preserve.
+        bool round_dot = !is_closed() && _options.has_dash_array() &&
+                         _options.start_cap() == BL_STROKE_CAP_ROUND && _options.end_cap() == BL_STROKE_CAP_ROUND &&
+                         _input_iter.position_from(_input_beginning).vertex_offset - figure_start.vertex_offset == 2u &&
+                         _input_beginning.vertex_data[figure_start.vertex_offset + 1u] == _p_initial;
+        if (!round_dot) {
+          a_out().done(a_path());
+          b_out().done(b_path());
+          continue;
+        }
+
+        BL_PROPAGATE(open_curve(s, BLPoint(0.0, 1.0)));
       }
 
       if (!s.inf_nan_checker.is_ok()) {
@@ -682,31 +638,28 @@ SmoothPolyTo:
       Side side = side_from_normals(s.n0, n1);
       BLPoint m = s.n0 + n1;
       BLPoint k = m * d2(side) / magnitude_squared(m);
-      BLPoint w1 = n1 * d(side);
 
-      size_t miter_flag = 0;
+      // Keep the offset packed. Otherwise Clang can split the vertex stores and scalarize
+      // the min/max comparisons when the next inner join reads those vertices as pairs.
+      Vec::f64x2 offset = Vec::f64x2(n1.x, n1.y) * d(side);
+      BLPoint w1(offset.x, offset.y);
 
-      if (side == Side::kA) {
-        PathAppender& outer = a_appender;
-        outer_join<false>(s, outer, n1, w1, k, d(side), d2(side), miter_flag);
-        outer.line_to(p1 + w1);
-
-        PathAppender& inner = b_appender;
-        inner_join_line_to(s, inner, s.p0 - w1, p1 - w1, s.p0 - k);
-      }
-      else {
-        PathAppender& outer = b_appender;
-        outer_join<false>(s, outer, n1, w1, k, d(side), d2(side), miter_flag);
-        outer.line_to(p1 + w1);
-
-        PathAppender& inner = a_appender;
-        inner_join_line_to(s, inner, s.p0 - w1, p1 - w1, s.p0 - k);
-      }
+      if (side == Side::kA)
+        join_line_sides(s, a_appender, b_appender, side, p1, n1, w1, k);
+      else
+        join_line_sides(s, b_appender, a_appender, side, p1, n1, w1, k);
     }
 
     s.p0 = p1;
     s.n0 = n1;
     return BL_SUCCESS;
+  }
+
+  BL_INLINE_IF_NOT_DEBUG void join_line_sides(const State& s, PathAppender& outer, PathAppender& inner, Side side,
+                                              BLPoint p1, BLPoint n1, BLPoint w1, BLPoint k) noexcept {
+    outer_join<false>(s, outer, n1, w1, k, d(side), d2(side));
+    outer.line_to(p1 + w1);
+    inner_join_line_to(s, inner, s.p0 - w1, p1 - w1, s.p0 - k);
   }
 
   // Opens a new figure at the current point `s.p0`. The first vertex (MOVE) is calculated by offsetting `s.p0`
@@ -738,41 +691,34 @@ SmoothPolyTo:
     BLPoint m = s.n0 + n1;
     BLPoint k = m * d2(side) / magnitude_squared(m);
     BLPoint w1 = n1 * d(side);
-    size_t dummy_miter_flag;
 
-    outer_join(s, outer_appender(side), n1, w1, k, d(side), d2(side), dummy_miter_flag);
+    outer_join(s, outer_appender(side), n1, w1, k, d(side), d2(side));
     inner_join_curve_to(s, inner_appender(side), s.p0 - w1);
 
     s.n0 = n1;
     return BL_SUCCESS;
   }
 
-  BL_INLINE_IF_NOT_DEBUG BLResult join_cusp(State& s, BLPoint n1) noexcept {
-    Side side = side_from_normals(s.n0, n1);
-    BLPoint w1 = n1 * d(side);
-
-    dull_round_join(s, outer_appender(side), d(side), d2(side), w1);
-    inner_appender(side).line_to(s.p0 - w1);
-
-    s.n0 = n1;
-    return BL_SUCCESS;
-  }
-
-  BL_INLINE_IF_NOT_DEBUG BLResult join_cusp_and_line_to(State& s, BLPoint n1, BLPoint p1) noexcept {
+  // At a cusp, round the outer side and optionally continue along a straight segment.
+  BL_INLINE_IF_NOT_DEBUG void join_cusp(State& s, BLPoint n1, const BLPoint* line_end = nullptr) noexcept {
     Side side = side_from_normals(s.n0, n1);
     BLPoint w1 = n1 * d(side);
 
     PathAppender& outer = outer_appender(side);
-    dull_round_join(s, outer, d(side), d2(side), w1);
-    outer.line_to(p1 + w1);
-
     PathAppender& inner = inner_appender(side);
+    BLPoint pb = s.p0 + w1;
+    BLPoint nm = normal(unit_vector(pb - outer.prev_vertex()));
+    if (Math::is_finite(nm.x)) {
+      emit_round_join(s, outer, d(side), d2(side), pb, nm);
+    }
     inner.line_to(s.p0 - w1);
-    inner.line_to(p1 - w1);
 
+    if (line_end) {
+      outer.line_to(*line_end + w1);
+      inner.line_to(*line_end - w1);
+      s.p0 = *line_end;
+    }
     s.n0 = n1;
-    s.p0 = p1;
-    return BL_SUCCESS;
   }
 
   BL_INLINE_IF_NOT_DEBUG BLResult smooth_poly_to(State& s, const BLPoint* poly, size_t count) noexcept {
@@ -811,7 +757,7 @@ SmoothPolyTo:
       }
 
       n1 = normal(unit_vector(v1));
-      BL_PROPAGATE(join_cusp_and_line_to(s, n1, p1));
+      join_cusp(s, n1, &p1);
     }
 
     return BL_SUCCESS;
@@ -831,14 +777,12 @@ SmoothPolyTo:
     BLPoint w1 = n1 * d(side);
     BLPoint k = m * d2(side) / magnitude_squared(m);
 
-    size_t miter_flag = 0;
-
     SideData& outer_side = side_data(side);
-    outer_join(s, outer_side.appender, n1, w1, k, d(side), d2(side), miter_flag);
+    bool miter = outer_join(s, outer_side.appender, n1, w1, k, d(side), d2(side));
 
     // Shift the start point to be at the miter intersection and remove the
     // Line from the intersection to the start of the path if miter was applied.
-    if (miter_flag) {
+    if (miter) {
       BLPoint* vertex_start = PathDetail::get_vertex_data(outer_side.path) + side_data(side).figure_pos.vertex_offset;
       uint8_t* control_start = PathDetail::get_control_data_rev(outer_side.path) - side_data(side).figure_pos.control_offset;
 
@@ -891,9 +835,9 @@ SmoothPolyTo:
     }
   }
 
-  // Calculates the outer join. Line joins can finish a miter directly at the next offset vertex.
+  // Returns whether the outer join emitted a miter. Line joins can finish a miter directly at the next offset vertex.
   template<bool kEmitMiterEnd = true>
-  BL_INLINE_IF_NOT_DEBUG BLResult outer_join(const State& s, PathAppender& appender, BLPoint n1, BLPoint w1, BLPoint k, double d, double d2, size_t& miter_flag) noexcept {
+  BL_INLINE_IF_NOT_DEBUG bool outer_join(const State& s, PathAppender& appender, BLPoint n1, BLPoint w1, BLPoint k, double d, double d2) noexcept {
     size_t prev_is_line = size_t(appender.prev_command() == BL_PATH_CMD_LINE);
     BLPoint pb = s.p0 + w1;
 
@@ -905,8 +849,7 @@ SmoothPolyTo:
         appender.line_to(pb);
       }
 
-      miter_flag = 1;
-      return BL_SUCCESS;
+      return true;
     }
 
     if (_join_type == BL_STROKE_JOIN_MITER_CLIP) {
@@ -924,11 +867,10 @@ SmoothPolyTo:
       appender.line_to(Math::madd(-b2, normal(s.n0), Math::madd(d, s.n0, s.p0)));
       appender.line_to(Math::madd( b2, normal( n1), Math::madd(d, n1, s.p0)));
 
-      miter_flag = 1;
       if constexpr (kEmitMiterEnd) {
         appender.line_to(pb);
       }
-      return BL_SUCCESS;
+      return true;
     }
 
     if (_join_type == BL_STROKE_JOIN_ROUND) {
@@ -937,47 +879,25 @@ SmoothPolyTo:
       if (dot(s.n0, n1) < 0.0) {
         // Obtuse angle (2 segments).
         BLPoint nm = normal(unit_vector(pb - pa));
-        BLPoint nk = s.n0 + nm;
-        nk = d2 * nk / magnitude_squared(nk);
-
-        BLPoint pc1 = s.p0 + nk;
-        BLPoint pp1 = Math::madd(d, nm, s.p0);
-        BLPoint pc2 = lerp(pc1, pp1, 2.0);
-        double w = conic_weight_from_vectors(s.p0, pc1, pp1);
-
-        appender.conic_to(pc1, pp1, w);
-        appender.conic_to(pc2, pb, w);
+        emit_round_join(s, appender, d, d2, pb, nm);
       }
       else {
         // Acute angle (1 segment).
-        BLPoint nk = s.n0 + n1;
-        nk = d2 * nk / magnitude_squared(nk);
-
-        BLPoint pc = s.p0 + nk;
+        BLPoint pc = s.p0 + k;
         double w = conic_weight_from_vectors(s.p0, pc, pb);
 
         appender.conic_to(pc, pb, w);
       }
 
-      return BL_SUCCESS;
+      return false;
     }
 
     // Bevel or unknown `_join_type`.
     appender.line_to(pb);
-    return BL_SUCCESS;
+    return false;
   }
 
-  // Calculates round join to `pb` (dull angle), only used by offsetting cusps.
-  BL_INLINE_IF_NOT_DEBUG BLResult dull_round_join(const State& s, PathAppender& out, double d, double d2, BLPoint w1) noexcept {
-    BLPoint pa = out.prev_vertex();
-    BLPoint pb = s.p0 + w1;
-    BLPoint n2 = normal(unit_vector(pb - pa));
-
-    if (!Math::is_finite(n2.x)) {
-      return BL_SUCCESS;
-    }
-
-    BLPoint nm = normal(unit_vector(pb - pa));
+  static BL_INLINE_IF_NOT_DEBUG void emit_round_join(const State& s, PathAppender& out, double d, double d2, BLPoint pb, BLPoint nm) noexcept {
     BLPoint k = s.n0 + nm;
     k = d2 * k / magnitude_squared(k);
 
@@ -988,7 +908,6 @@ SmoothPolyTo:
 
     out.conic_to(pc1, pp1, w);
     out.conic_to(pc2, pb, w);
-    return BL_SUCCESS;
   }
 
   // Pass points by value so the caller's shared quad/conic temporary can stay in registers.
@@ -1027,7 +946,7 @@ SmoothPolyTo:
     QuadDerivativeCoefficients dc = quad_derivative_coefficients(quad);
     s.inf_nan_checker.accumulate(dc.a);
 
-    // Cubic approximation can introduce collinear reversals in otherwise regular curves. Classify these
+    // Approximating curves can introduce collinear reversals in otherwise regular curves. Classify these
     // before solving offset cusps, reusing the derivative cross product needed by quad_offset_cusp_ts().
     // Its scale is four times the control-edge cross product used to classify quadratic path commands.
     if constexpr (kCheckDegenerate) {
@@ -1038,10 +957,17 @@ SmoothPolyTo:
 
     double ts[3];
     size_t tn = quad_offset_cusp_ts(dc, d(), ts, Math::kCurveMinT, Math::kCurveMaxT);
-    ts[tn++] = 1.0;
-
-    QuadCurveTsIter iter(quad, Span<const double>(ts, tn));
     double m = double(_approx.offset_parameter);
+
+    // Most conic pieces have no offset cusps. Avoid splitting them at t == 1.
+    QuadCurveTsIter iter;
+    if (tn == 0) {
+      iter.part.assign_curve(quad);
+    }
+    else {
+      ts[tn++] = 1.0;
+      iter.reset(quad, Span<const double>(ts, tn));
+    }
 
     do {
       for (;;) {
@@ -1069,7 +995,7 @@ SmoothPolyTo:
           return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
         }
       }
-    } while (iter.next());
+    } while (tn && iter.next());
 
     return BL_SUCCESS;
   }
@@ -1092,22 +1018,29 @@ SmoothPolyTo:
     b_out().quad_to(p1 - k1, p2 - k2);
   }
 
-  struct CubicApproximateSink {
-    Stroker& _stroker;
-    State& _state;
+  // Share the generated-quad offset code across both approximations. A private copy of
+  // the state lets the main stroke loop keep its line cursors and vertices in registers.
+  struct QuadSink {
+    Stroker& stroker;
+    State state;
 
-    BL_INLINE CubicApproximateSink(Stroker& stroker, State& state) noexcept
-      : _stroker(stroker),
-        _state(state) {}
-
-    BL_INLINE BLResult operator()(QuadRef quad) const noexcept {
-      return _stroker.offset_quad<true>(_state, quad);
+    BL_NOINLINE BLResult operator()(QuadRef quad) noexcept {
+      return stroker.offset_quad<true>(state, quad);
     }
   };
 
-  BL_INLINE_IF_NOT_DEBUG BLResult offset_cubic(State& s, const BLPoint bez[4]) noexcept {
-    CubicApproximateSink sink(*this, s);
-    return approximate_cubic_with_quads(cubic_ref(bez), double(_approx.simplify_tolerance), sink);
+  BL_INLINE_IF_NOT_DEBUG BLResult offset_conic(State& s, ConicRef curve) noexcept {
+    QuadSink sink{*this, s};
+    BL_PROPAGATE(approximate_conic_with_quads(curve, double(_approx.simplify_tolerance), sink));
+    s = sink.state;
+    return BL_SUCCESS;
+  }
+
+  BL_INLINE_IF_NOT_DEBUG BLResult offset_cubic(State& s, const BLPoint bez[4], uint32_t count) noexcept {
+    QuadSink sink{*this, s};
+    BL_PROPAGATE(approximate_cubic_pieces_with_quads(cubic_ref(bez), count, sink));
+    s = sink.state;
+    return BL_SUCCESS;
   }
 
   BL_INLINE_IF_NOT_DEBUG BLResult add_cap(PathAppender& out, BLPoint pivot, BLPoint p1, uint32_t cap_type) noexcept {
@@ -1173,9 +1106,7 @@ BLResult stroke_path(
   BLPath& c,
   BLPathStrokeSinkFunc sink, void* user_data
 ) noexcept {
-  BLSpan<const float> dash_array = options.dash_array();
-
-  if (dash_array.size() >= 2u) {
+  if (options.has_dash_array()) {
     BLPath dashed;
     BL_PROPAGATE(dash_path(input, options, approx, dashed, nullptr, nullptr));
     return Stroker(dashed.view(), options, approx, &a, &b, &c).stroke(sink, user_data);

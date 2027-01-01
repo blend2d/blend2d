@@ -299,6 +299,7 @@ BL_API_IMPL BLResult bl_runtime_init() noexcept {
   bl_string_rt_init(rt);
   bl_transform_rt_init(rt);
   bl_path_rt_init(rt);
+  bl_path_on_path_rt_init(rt);
   bl_stroke_options_rt_init(rt);
   bl_image_rt_init(rt);
 

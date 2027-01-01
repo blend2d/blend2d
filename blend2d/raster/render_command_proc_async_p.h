@@ -9,6 +9,7 @@
 #include <blend2d/axl/bitops_p.h>
 #include <blend2d/axl/bit_set_ops.h>
 #include <blend2d/axl/commons.h>
+#include <blend2d/core/image_p.h>
 #include <blend2d/raster/edge_builder_p.h>
 #include <blend2d/raster/render_batch_p.h>
 #include <blend2d/raster/render_command_proc_sync_p.h>
@@ -470,6 +471,19 @@ SaveState:
   return CommandStatus(!edges && !active);
 }
 
+static CommandStatus copy_from(ProcData& proc_data, const RenderCommand& command) noexcept {
+  const BLImageImpl* source = command._payload.box_mask_a.mask_image_i.ptr;
+  const BLImageData& dst = proc_data.work_data()->ctx_data.dst;
+  int y0 = int(proc_data.band_y0());
+  int y1 = bl_min(int(proc_data.band_y1()), source->size.h);
+  BL_ASSERT(y0 < y1);
+
+  uint8_t* dst_pixels = static_cast<uint8_t*>(dst.pixel_data) + intptr_t(y0) * dst.stride;
+  const uint8_t* src_pixels = static_cast<const uint8_t*>(source->pixel_data) + intptr_t(y0) * source->stride;
+  ImageDetail::copy_data(dst_pixels, dst.stride, src_pixels, source->stride, source->size.w, y1 - y0, BLFormat(source->format));
+  return CommandStatus(y1 == source->size.h);
+}
+
 static CommandStatus process_command(ProcData& proc_data, const RenderCommand& command, int32_t prev_band_fy1, int32_t next_band_fy0) noexcept {
   switch (command.type()) {
     case RenderCommandType::kFillBoxA:
@@ -483,6 +497,9 @@ static CommandStatus process_command(ProcData& proc_data, const RenderCommand& c
 
     case RenderCommandType::kFillBoxMaskA:
       return fill_box_mask_a(proc_data, command);
+
+    case RenderCommandType::kCopyFrom:
+      return copy_from(proc_data, command);
 
     default:
       return CommandStatus::kDone;

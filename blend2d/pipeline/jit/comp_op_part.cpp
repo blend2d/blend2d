@@ -379,15 +379,15 @@ void CompOpPart::src_fetch(Pixel& p, PixelCount n, PixelFlags flags, PixelPredic
     BL_ASSERT(n == PixelCount(1));
 
     if (p.is_rgba32()) {
-      if (!bl_test_flag(flags, PixelFlags::kImmutable)) {
-        if (bl_test_flag(flags, PixelFlags::kUC)) {
-          pc->new_vec128_array(p.uc, 1, "uc");
-          pc->v_cvt_u8_lo_to_u16(p.uc[0], _partial_pixel.pc[0]);
-        }
-        else {
-          pc->new_vec128_array(p.pc, 1, "pc");
-          pc->v_mov(p.pc[0], _partial_pixel.pc[0]);
-        }
+      if (bl_test_flag(flags, PixelFlags::kUC)) {
+        // NOTE: Always unpack to a new register, even when the pixel is immutable - `satisfy_pixels()` would unpack
+        // it in place without AVX, which would destroy the remaining pixels stored in `_partial_pixel`.
+        pc->new_vec128_array(p.uc, 1, "uc");
+        pc->v_cvt_u8_lo_to_u16(p.uc[0], _partial_pixel.pc[0]);
+      }
+      else if (!bl_test_flag(flags, PixelFlags::kImmutable)) {
+        pc->new_vec128_array(p.pc, 1, "pc");
+        pc->v_mov(p.pc[0], _partial_pixel.pc[0]);
       }
       else {
         p.pc.init(_partial_pixel.pc[0]);
@@ -4237,15 +4237,11 @@ void CompOpPart::v_mask_proc_rgba32_vec(Pixel& out, PixelCount n, PixelFlags fla
         pc->v_add_i16(dv, dv, sv);
         pc->v_mul_u16(dv, dv, vm);
 
-        pc->vZeroAlphaW(vm, vm);
-        pc->v_inv255_u16(vm, vm);
-
-        pc->v_mul_u16(yv, yv, vm);
-
-        if (bl_test_flag(coverage_flags, PixelCoverageFlags::kImmutable)) {
-          pc->v_inv255_u16(vm[0], vm[0]);
-          pc->v_swizzle_u32x4(vm[0], vm[0], swizzle(2, 2, 0, 0));
-        }
+        // NOTE: The mask must not be inverted in place - `vm` can be a narrower view of a wider mask register and
+        // writing to it (VEX/EVEX encoding) would clear the upper part, which is still needed by the caller.
+        pc->vZeroAlphaW(zv, vm);
+        pc->v_inv255_u16(zv, zv);
+        pc->v_mul_u16(yv, yv, zv);
 
         pc->v_add_i16(dv, dv, yv);
         pc->v_div255_u16(dv);

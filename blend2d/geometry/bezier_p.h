@@ -9,7 +9,6 @@
 #include <blend2d/axl/fixedarray_p.h>
 #include <blend2d/axl/span_p.h>
 #include <blend2d/geometry/commons_p.h>
-#include <blend2d/geometry/tolerance_p.h>
 
 //! \cond INTERNAL
 //! \addtogroup blend2d_geometry
@@ -25,7 +24,7 @@ namespace bl::Geometry {
 //! Quad Coefficients:
 //!
 //! ```
-//! A =    p0 + 2*p1 + p2
+//! A =    p0 - 2*p1 + p2
 //! B = -2*p0 + 2*p1
 //! C =    p0
 //! ```
@@ -267,10 +266,6 @@ static BL_INLINE double quad_parameter_at_angle(QuadRef curve, double m) noexcep
   return bl_min(1.0, m * v0_sq / (v0_cross_v1 + m * (v0_sq - v0_dot_v1)));
 }
 
-static BL_INLINE double quad_curvature_metric(QuadRef curve) noexcept {
-  return cross(curve[2] - curve[1], curve[1] - curve[0]);
-}
-
 // Keep the root calculation out of line so sharing boa^2 with the rejection test cannot change FMA contraction.
 static BL_NOINLINE size_t quad_solve_offset_cusp_ts(
   double alen2, double blen2, double boa, double radius_metric,
@@ -362,6 +357,29 @@ static BL_INLINE void quad_split(QuadRef curve, QuadRefMut a_out, QuadRefMut b_o
   b_out.assign_curve(p01_p12, p12, cp2);
 }
 
+//! Split at an interior parameter returned by `quad_parameter_at_angle()`. The remainder
+//! can replace the input in place. Reject splits that would repeat the same curve.
+static BL_INLINE BLResult quad_split_at_angle(QuadRef curve, QuadRefMut before, QuadRefMut after, double t) noexcept {
+  if (!(t > 0.0 && t < 1.0)) {
+    return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
+  }
+
+  BLPoint control = curve[1];
+  double turn = cross(control - curve[0], curve[2] - control);
+  quad_split(curve, before, after, t);
+  if (turn == 0.0) {
+    // At a collinear reversal the split is the stationary point. Preserve both zero
+    // tangents exactly so rounding cannot introduce another tiny reversal.
+    before[1] = before[2];
+    after[1] = after[0];
+  }
+
+  if (after[0] == before[0] && after[1] == control) {
+    return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
+  }
+  return BL_SUCCESS;
+}
+
 static BL_INLINE void quad_split_before(QuadRef curve, QuadRefMut out, double t) noexcept {
   BLPoint p01(lerp(curve[0], curve[1], t));
   BLPoint p12(lerp(curve[1], curve[2], t));
@@ -390,20 +408,30 @@ static BL_INLINE double gauss_legendre_quad_speed(double wz, double xz, BLPoint 
   return magnitude(Math::madd(dca, xzv, dcb) * wz);
 }
 
-//! Approximates the arc length of an angle-bounded quadratic using a 4-node Gauss-Legendre quadrature.
-//! Split sharp curves and stationary reversals before calling this function.
-static BL_INLINE double quad_length(QuadRef curve) noexcept {
+static BL_INLINE double quad_length_from_derivative(QuadDerivativeCoefficients dc) noexcept {
   // https://pomax.github.io/bezierinfo/legendre-gauss.html
   // Let `wz = (z / 2) * w` and `xz = (z / 2) * x + (z / 2)` with `z = 1`,
   // so that `sum += wz * (B + xz * A).length` is the arc length.
-  QuadDerivativeCoefficients dc = quad_derivative_coefficients(curve);
-
   // Weights and abscissae for `n = 4`.
   double sum1 = gauss_legendre_quad_speed(0.1739274225687269, 0.06943184420297371, dc.a, dc.b) +
                 gauss_legendre_quad_speed(0.3260725774312731, 0.33000947820757190, dc.a, dc.b);
   double sum2 = gauss_legendre_quad_speed(0.3260725774312731, 0.66999052179242810, dc.a, dc.b) +
                 gauss_legendre_quad_speed(0.1739274225687269, 0.93056815579702630, dc.a, dc.b);
   return sum1 + sum2;
+}
+
+//! Approximates the arc length of an angle-bounded quadratic using a 4-node Gauss-Legendre quadrature.
+//! Split sharp curves and stationary reversals before calling this function.
+static BL_INLINE double quad_length(QuadRef curve) noexcept {
+  return quad_length_from_derivative(quad_derivative_coefficients(curve));
+}
+
+//! Invert the monotone scalar quadratic with control points (0, a, 1) at d.
+//! For a in [0, 1] and d in (0, 1), rationalizing the unique interior root of
+//! (1 - 2a)t^2 + 2at = d also covers the linear case a = 1/2.
+static BL_INLINE double quad_invert_monotone(double a, double d) noexcept {
+  double b = 1.0 - a;
+  return d / (a + Math::sqrt(Math::lerp(a * a, b * b, d)));
 }
 
 static BL_INLINE double quad_interpolate_at_length(QuadRef curve, double d) noexcept {
@@ -420,19 +448,17 @@ static BL_INLINE double quad_interpolate_at_length(QuadRef curve, double d) noex
   if (d >= total)
     return 1.0;
 
-  // Solve `(d2 - d1) * t^2 + 2 * d1 * t = d` for `t` (`t = 1` -> `d1 + d2 = d`). A root in `[0, 1]` exists
-  // because `0 < d < total`; the chord fraction `d / total` is a safe in-range fallback for rounding edges.
-  double roots[2];
-  return Math::quad_roots(roots, d2 - d1, d1 * 2.0, -d, 0.0, 1.0) ? roots[0] : d / total;
+  // Normalize the control polygon to [0, 1]. A positive distance can underflow on division.
+  double u = d / total;
+  return u > 0.0 && u < 1.0 ? quad_invert_monotone(d1 / total, u) : u;
 }
 
 //! Returns the parameter `t` at which the quadratic `curve` reaches arc length `length` from its start.
 //! The curve must satisfy the same angle bound as required by `quad_length()`.
-static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length) noexcept {
+static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length, double total_length) noexcept {
   if (!(length > 0.0))
     return 0.0;
 
-  double total_length = quad_length(curve);
   if (length >= total_length)
     return 1.0;
 
@@ -446,10 +472,9 @@ static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length) n
   // Refine the control-polygon estimate in either direction. Keep a bracket so a zero or very small
   // derivative (at a cusp, for example) cannot take a Newton step outside the curve.
   for (uint32_t i = 0; i < 32; i++) {
-    Quad prefix;
-    quad_split_before(curve, prefix, t);
-
-    double error = quad_length(prefix) - length;
+    // Integrate B'(t*u) on [0, 1] and multiply by t. This avoids rebuilding a prefix
+    // and differencing its translated control points on every Newton iteration.
+    double error = t * quad_length_from_derivative({dc.a * t, dc.b}) - length;
     if (bl_abs(error) <= length * 1e-12)
       break;
 
@@ -469,6 +494,10 @@ static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length) n
   }
 
   return t;
+}
+
+static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length) noexcept {
+  return quad_parameter_at_length(curve, length, quad_length(curve));
 }
 
 static BL_INLINE BLPoint* quad_split_with_ts(QuadRef curve, BLPoint* out, Span<const double> ts) noexcept {
@@ -602,7 +631,7 @@ public:
 //!
 //! ```
 //! A =   -p0 + 3*p1 - 3*p2 + p3 => 3*(p1 - p2) + p3 - p0
-//! B =  3*p0 - 6*p1 + 3*p2      => 3*(p0 - 2*p2 + p3)
+//! B =  3*p0 - 6*p1 + 3*p2      => 3*(p0 - 2*p1 + p2)
 //! C = -3*p0 + 3*p1             => 3*(p1 - p0)
 //! D =    p0                    => p0
 //! ```
@@ -632,10 +661,10 @@ struct Cubic {
 
   template<typename U>
   BL_INLINE_NODEBUG Cubic(const Cubic<U>& other) noexcept
-    : vtx{other.vtx[0], other.vtx[1], other.vtx[2]} {}
+    : vtx{other.vtx[0], other.vtx[1], other.vtx[2], other.vtx[3]} {}
 
   BL_INLINE_NODEBUG explicit Cubic(const Vertex* arr) noexcept
-    : vtx{arr[0], arr[1], arr[2]} {}
+    : vtx{arr[0], arr[1], arr[2], arr[3]} {}
 
   BL_INLINE_NODEBUG Cubic(const Vertex& p0, const Vertex& p1, const Vertex& p2, const Vertex& p3) noexcept
     : vtx{p0, p1, p2, p3} {}
@@ -864,30 +893,31 @@ static BL_INLINE bool is_cubic_flat(CubicRef curve, double f) {
   }
 }
 
-static BL_INLINE void get_cubic_inflection_parameter(CubicRef curve, double& tc, double& tl) noexcept {
+//! Returns the interior cusp parameter of a non-collinear cubic, or zero if there is none.
+static BL_INLINE double cubic_parameter_at_cusp(CubicRef curve) noexcept {
+  // A non-collinear cubic cannot have two stationary points. Reject endpoint roots
+  // before division, since rounding can move t = 1 just inside the interval.
+  if (curve[0] == curve[1] || curve[2] == curve[3]) {
+    return 0.0;
+  }
+
   CubicDerivativeCoefficients dc = cubic_derivative_coefficients(curve);
 
-  // To get the inflections C'(t) cross C''(t) = at^2 + bt + c = 0 needs to be solved for 't'.
-  // The first coefficient of the quadratic formula is also the denominator.
+  // At a cusp B'(t) = a*t^2 + b*t + c vanishes. Crossing with a eliminates the quadratic term.
   double den = cross(dc.b, dc.a);
-
-  if (den != 0) {
-    // Two roots might exist, solve with quadratic formula ('tl' is real).
-    tc = cross(dc.a, dc.c) / den;
-    tl = tc * tc + cross(dc.b, dc.c) / den;
-
-    // If 'tl < 0' there are two complex roots (no need to solve).
-    // If 'tl == 0' there is a real double root at tc (cusp case).
-    // If 'tl > 0' two real roots exist at 'tc - Sqrt(tl)' and 'tc + Sqrt(tl)'.
-    if (tl > 0) {
-      tl = Math::sqrt(tl);
-    }
+  if (den == 0.0) {
+    return 0.0;
   }
-  else {
-    // One real root might exist, solve linear case ('tl' is NaN).
-    tc = -0.5 * cross(dc.c, dc.b) / cross(dc.c, dc.a);
-    tl = Math::nan<double>();
+
+  double t = cross(dc.a, dc.c) / den;
+  if (!(t > 0.0 && t < 1.0)) {
+    return 0.0;
   }
+
+  // Check both components of B'(t), allowing for rounding when t is not exactly representable.
+  BLPoint residual = bl_abs(Math::madd(Math::madd(dc.a, t, dc.b), t, dc.c));
+  BLPoint tolerance = ((bl_abs(dc.a) * t + bl_abs(dc.b)) * t + bl_abs(dc.c)) * Math::epsilon<double>();
+  return axl::bool_and(residual.x <= tolerance.x, residual.y <= tolerance.y) ? t : 0.0;
 }
 
 static BL_INLINE BLPoint cubic_start_tangent(CubicRef curve) noexcept {
@@ -896,17 +926,6 @@ static BL_INLINE BLPoint cubic_start_tangent(CubicRef curve) noexcept {
   BLPoint t30 = curve.vtx[3] - curve.vtx[0];
 
   if (is_zero(out)) out = t20;
-  if (is_zero(out)) out = t30;
-
-  return out;
-}
-
-static BL_INLINE BLPoint cubic_end_tangent(CubicRef curve) noexcept {
-  BLPoint out = curve.vtx[3] - curve.vtx[2];
-  BLPoint t31 = curve.vtx[3] - curve.vtx[1];
-  BLPoint t30 = curve.vtx[3] - curve.vtx[0];
-
-  if (is_zero(out)) out = t31;
   if (is_zero(out)) out = t30;
 
   return out;
@@ -929,9 +948,11 @@ static BL_INLINE void cubic_split(CubicRef curve, CubicRefMut a, CubicRefMut b) 
 }
 
 static BL_INLINE void cubic_split(CubicRef curve, CubicRefMut a, CubicRefMut b, double t) noexcept {
-  BLPoint p01(lerp(curve.vtx[0], curve.vtx[1], t));
-  BLPoint p12(lerp(curve.vtx[1], curve.vtx[2], t));
-  BLPoint p23(lerp(curve.vtx[2], curve.vtx[3], t));
+  // Preserve stationary endpoint handles exactly. Even lerp(p, p, t) can move by
+  // one ulp, introducing an arbitrary tangent when a sub-curve is stroked or dashed.
+  BLPoint p01 = curve[0] == curve[1] ? curve[0] : lerp(curve[0], curve[1], t);
+  BLPoint p12 = lerp(curve[1], curve[2], t);
+  BLPoint p23 = curve[2] == curve[3] ? curve[3] : lerp(curve[2], curve[3], t);
 
   a.vtx[0] = curve.vtx[0];
   a.vtx[1] = p01;
@@ -1115,18 +1136,20 @@ static BL_INLINE BLPoint* cubic_split_with_options(CubicRef curve, BLPoint* out)
   return out;
 }
 
-static BL_INLINE void approximate_cubic_with_two_quads(CubicRef curve, BLPoint quads[7]) noexcept {
+static BL_INLINE void approximate_cubic_with_two_quads(CubicRef curve, BLPoint quads[5]) noexcept {
   BLPoint c1 = lerp(curve.vtx[0], curve.vtx[1], 0.75);
   BLPoint c2 = lerp(curve.vtx[3], curve.vtx[2], 0.75);
   BLPoint pm = lerp(c1, c2);
 
-  if (c1 == curve.vtx[0]) {
-    c1 = line_vector_intersection_safe(curve.vtx[0], cubic_start_tangent(curve), pm, cubic_derivative_at(curve, 0.5), lerp(curve.vtx[0], pm));
-  }
-
-  if (c2 == curve.vtx[3]) {
-    c2 = line_vector_intersection_safe(curve.vtx[3], cubic_end_tangent(curve), pm, cubic_derivative_at(curve, 0.5), lerp(curve.vtx[3], pm));
-  }
+  // With P0 == P1 the start tangent points towards P2. Its intersection with the
+  // midpoint tangent is P0 + (P2 - P0) / 4, even in the limit of parallel tangents.
+  // Match Q(s) to B(u/2) by 3u^2 = 2s + s^2. The residual is A*(u^3 - s^2)/8,
+  // where A is cubic_identity(). Since s <= u <= (2+s)/3, this stays within |A|/54.
+  // The other endpoint follows by reversal.
+  if (curve[0] == curve[1])
+    c1 = lerp(curve[0], curve[2], 0.25);
+  if (curve[2] == curve[3])
+    c2 = lerp(curve[3], curve[1], 0.25);
 
   quads[0] = curve.vtx[0];
   quads[1] = c1;
@@ -1135,104 +1158,65 @@ static BL_INLINE void approximate_cubic_with_two_quads(CubicRef curve, BLPoint q
   quads[4] = curve.vtx[3];
 }
 
+// Each piece emits two quadratics. Above the limit, cover the whole cubic at reduced accuracy.
+static constexpr uint32_t kMaxCubicPieces = 512u / 2u;
+
+static BL_INLINE BLResult cubic_approximation_piece_count(CubicRef curve, double simplify_tolerance, uint32_t& count) noexcept {
+  // On the first half B(t) - Q(2t) = A*t^2*(t - 1/2), whose magnitude peaks at
+  // t = 1/3. The second half is symmetric. Each of n equal pieces scales A by 1/n^3.
+  double limit = 54.0 * simplify_tolerance;
+  double a_sq = magnitude_squared(cubic_identity(curve));
+
+  if (BL_UNLIKELY(!(limit > 0.0) || !Math::is_finite(limit)))
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+
+  if (BL_UNLIKELY(!Math::is_finite(a_sq)))
+    return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
+
+  count = 1;
+  if (a_sq > Math::square(limit)) {
+    double ratio = Math::sqrt(a_sq) / limit;
+    if (BL_UNLIKELY(ratio >= double(kMaxCubicPieces * kMaxCubicPieces * kMaxCubicPieces))) {
+      count = kMaxCubicPieces;
+    }
+    else {
+      // Check the integer cube so a rounded cube root cannot drop or add a piece.
+      count = uint32_t(Math::cbrt(ratio));
+      count += uint32_t(double(count) * count * count < ratio);
+    }
+  }
+  return BL_SUCCESS;
+}
+
 template<typename Callback>
-static BL_INLINE BLResult approximate_cubic_with_quads(CubicRef curve, double simplify_tolerance, const Callback& callback) noexcept {
-  // Tolerance consists of a prefactor (27/4 * 2^3) combined with `simplify_tolerance`.
-  double tolerance_sq = Math::square(54.0 * simplify_tolerance);
-
-  // Smallest parameter step to satisfy tolerance condition.
-  double t = Math::pow(tolerance_sq / magnitude_squared(cubic_identity(curve)), 1.0 / 6.0);
-
-  BLPoint cubic[7];
-  cubic[3] = curve.vtx[0];
-  cubic[4] = curve.vtx[1];
-  cubic[5] = curve.vtx[2];
-  cubic[6] = curve.vtx[3];
-
+static BL_INLINE BLResult approximate_cubic_pieces_with_quads(CubicRef curve, uint32_t count, Callback&& callback) noexcept {
+  BL_ASSERT(count >= 1u && count <= kMaxCubicPieces);
+  Cubic remaining(curve.vtx);
   for (;;) {
     BLPoint quads[5];
-    t = bl_min(1.0, t);
-
-    if (t >= 0.999) {
-      t = 1.0;
+    if (count == 1) {
+      approximate_cubic_with_two_quads(remaining, quads);
     }
-
-    // Split the cubic:
-    //   - cubic[0..3] contains the part before `t`.
-    //   - cubic[3..6] contains the part after `t`.
-    cubic_split(cubic_ref(cubic + 3), cubic_out(cubic), cubic_out(cubic + 3), t);
-    approximate_cubic_with_two_quads(cubic_ref(cubic), quads);
+    else {
+      Cubic before;
+      cubic_split(remaining, before, remaining, 1.0 / double(count));
+      approximate_cubic_with_two_quads(before, quads);
+    }
 
     for (size_t i = 0; i <= 2; i += 2) {
       BL_PROPAGATE(callback(quad_ref(quads + i)));
     }
 
-    if (t >= 1.0) {
+    if (--count == 0)
       return BL_SUCCESS;
-    }
-
-    // Recalculate the parameter.
-    double old_t = t;
-    t = t / (1.0 - t);
-
-    if (old_t - t < 1e-3) {
-      t += 0.01;
-    }
   }
 }
 
-static BL_INLINE double gauss_legendre_cubic(double wz, double xz, BLPoint dca, BLPoint dcb, BLPoint dcc) noexcept {
-  // A cubic's derivative is a quadratic `dca * t^2 + dcb * t + dcc`, so one extra `madd` is needed
-  // compared to `gauss_legendre_quadratic()` to evaluate `wz * |B'(xz)|`.
-  BLPoint xzv(xz, xz);
-  return magnitude(Math::madd(Math::madd(dca, xzv, dcb), xzv, dcc) * wz);
-}
-
-static BL_INLINE double cubic_length(CubicRef cubic) noexcept {
-  // https://pomax.github.io/bezierinfo/legendre-gauss.html
-  // Same Gauss-Legendre quadrature as `quad_length()`. A cubic's derivative is a quadratic (rather
-  // than a line), so `|B'(t)|` is the square root of a quartic and needs more nodes for comparable
-  // accuracy - `n = 8` is used here.
-  CubicDerivativeCoefficients dc = cubic_derivative_coefficients(cubic);
-
-  // Weights and abscissae for `n = 8` (mapped from `[-1, 1]` to `[0, 1]`, weights halved).
-  double sum1 = gauss_legendre_cubic(0.05061426814518815, 0.01985507175123185, dc.a, dc.b, dc.c) +
-                gauss_legendre_cubic(0.11119051722668725, 0.10166676129318665, dc.a, dc.b, dc.c);
-  double sum2 = gauss_legendre_cubic(0.15685332293894365, 0.23723379504183550, dc.a, dc.b, dc.c) +
-                gauss_legendre_cubic(0.18134189168918100, 0.40828267875217510, dc.a, dc.b, dc.c);
-  double sum3 = gauss_legendre_cubic(0.18134189168918100, 0.59171732124782490, dc.a, dc.b, dc.c) +
-                gauss_legendre_cubic(0.15685332293894365, 0.76276620495816450, dc.a, dc.b, dc.c);
-  double sum4 = gauss_legendre_cubic(0.11119051722668725, 0.89833323870681335, dc.a, dc.b, dc.c) +
-                gauss_legendre_cubic(0.05061426814518815, 0.98014492824876815, dc.a, dc.b, dc.c);
-  return (sum1 + sum2) + (sum3 + sum4);
-}
-
-static BL_INLINE double cubic_interpolate(CubicRef cubic, double d) noexcept {
-  double d1 = length(cubic[1], cubic[0]);
-  double d2 = length(cubic[2], cubic[1]);
-  double d3 = length(cubic[3], cubic[2]);
-  double fallback = (d1 + d2 + d3) / d;
-
-  // Approximate the cumulative length by integrating the speed modeled as a quadratic profile through
-  // the control-polygon edge lengths (d1, d2, d3), then solve `f(t) = d` for `t`:
-  //   f(t) = (d1 - 2*d2 + d3) * t^3 + 3 * (d2 - d1) * t^2 + 3 * d1 * t   (`t = 1` -> d1 + d2 + d3 = d).
-  double roots[3];
-  return Math::cubic_roots(roots, d1 - 2.0 * d2 + d3, 3.0 * (d2 - d1), 3.0 * d1, -d, 0.0, 1.0) ? roots[0] : fallback;
-}
-
-static BL_INLINE double cubic_parameter_at_length(CubicRef cubic, double length) noexcept {
-  double t = cubic_interpolate(cubic, length);
-
-  if (t < 1.0) {
-    Cubic c1, c2;
-    cubic_split(cubic, c1, c2, t);
-
-    // Refine solution one more time.
-    double d = length - cubic_length(c1);
-    t += (1.0 - t) * cubic_interpolate(c2, d);
-  }
-
-  return t;
+template<typename Callback>
+static BL_INLINE BLResult approximate_cubic_with_quads(CubicRef curve, double simplify_tolerance, Callback&& callback) noexcept {
+  uint32_t count;
+  BL_PROPAGATE(cubic_approximation_piece_count(curve, simplify_tolerance, count));
+  return approximate_cubic_pieces_with_quads(curve, count, callback);
 }
 
 //! \}
@@ -1654,42 +1638,89 @@ static BL_INLINE BLPoint* split_conic_to_spline(const BLPoint p[3], double w, BL
   return out;
 }
 
-//! Approximates a conic `curve` by a quad spline, invoking `callback` for each emitted quad.
+//! Approximates a conic of positive finite weight by dropping the weight of each piece.
 //!
-//! The conic is split repeatedly and the weight of each sufficiently-flat sub-conic is dropped, so its
-//! control polygon is used directly as the quad. The parameter step is chosen so that dropping the weight
-//! stays within `simplify_tolerance`. Unlike elevating the conic to a cubic first and then approximating
-//! that cubic with quads (which stacks two approximations), this operates on the conic directly and so
-//! avoids the extra error of the intermediate cubic. A conic with `w == 1` is already a quad and is emitted
-//! as a single quad.
+//! Match points by the difference X of their last and first barycentric coordinates. X increases
+//! from -1 to 1 on both the conic and the quad spline, so this covers both curves. Changing the
+//! middle coordinate Y at fixed X moves the point along (2*p1 - p0 - p2) / 2. On the conic,
+//! Z = w + (1/w - w)*Y satisfies Z^2 = 1 + (w^2 - 1)*X^2, so Z >= min(w, 1).
+//!
+//! Substituting a quad of dropped weight h at parameter t adds 16*t^2*(1-t)^2*e*(e+2) to Z^2,
+//! where e = (h-1)^2 / (2*h). Thus the increase in Z is at most e / min(w, 1), bounding the
+//! distance by |p0 - 2*p1 + p2| * max(w, 1) * e / (2*|w^2 - 1|) for every piece.
 template<typename Callback>
-static BL_INLINE BLResult approximate_conic_with_quads(ConicRef curve, double simplify_tolerance, const Callback& callback) noexcept {
+static BL_INLINE BLResult approximate_conic_with_quads(ConicRef curve, double simplify_tolerance, Callback&& callback) noexcept {
   double w = curve.w;
-  BLPoint v = (curve[2] - curve[1]) - (curve[1] - curve[0]);
+  double len = magnitude((curve[2] - curve[1]) - (curve[1] - curve[0]));
 
-  // Smallest parameter step so that dropping a sub-conic's weight satisfies the tolerance condition. When
-  // `w == 1` (or the control polygon is degenerate) the denominator is zero and `t` is infinite, so the loop
-  // is skipped and the whole curve is emitted as a single quad below.
-  double t = Math::pow((4.0 * simplify_tolerance * (w + 1.0)) / (bl_abs(w - 1.0) * magnitude(v)), 1.0 / 4.0);
+  // Scale both factors of |w^2 - 1| before multiplying to avoid overflow and cancellation near 1.
+  double scale = 1.0 / bl_max(1.0, w);
+  double diff = bl_abs(w - 1.0) * scale;
+  double sum = (w + 1.0) * scale;
 
-  Conic<BLPoint> c0(curve[0], curve[1], curve[2], w);
-
-  // Peel off `[0, t]` pieces as quads while a single quad doesn't already cover the whole remaining curve.
-  while (t > 0.0 && t < 1.0) {
-    Conic<BLPoint> c1, c2;
-    conic_split(conic_ref(c0), conic_out(c1), conic_out(c2), t);
-
-    BLPoint quad[3] = { c1[0], c1[1], c1[2] };
-    BL_PROPAGATE(callback(quad_ref(quad)));
-
-    // Reparametrize so the constant absolute step maps onto the remaining `[t, 1]` sub-conic.
-    t = t / (1.0 - t);
-    c0 = c2;
+  // The maximum deviation for a single quad occurs at the midpoint. This also handles w == 1.
+  if (diff * len <= 4.0 * simplify_tolerance * sum) {
+    return callback(quad_ref(curve.vtx));
   }
 
-  // The remaining sub-conic is flat enough - emit it as a single quad (weight dropped).
-  BLPoint quad[3] = { c0[0], c0[1], c0[2] };
-  return callback(quad_ref(quad));
+  // At fixed X both the conic and the two half-quads are within 1/(1+w) of the control
+  // polygon in Y. This handles arbitrarily large weights without squaring them.
+  if (BL_UNLIKELY(len * scale <= 2.0 * simplify_tolerance * sum)) {
+    Conic a, b;
+    conic_split(curve, a, b);
+    BL_PROPAGATE(callback(quad_ref(a.vtx)));
+    return callback(quad_ref(b.vtx));
+  }
+
+  // Solve (h-1)^2 / (2*h) = e on the same side of one as w, without cancellation.
+  double d = diff * sum;
+  double e = (2.0 * simplify_tolerance * d) / (len * scale);
+  double r = Math::sqrt(e * (e + 2.0));
+  double h = 1.0 + e + r;
+  if (w < 1.0) {
+    h = 1.0 / h;
+  }
+
+  // Write w = cos(A), h = cos(B) (cosh and sinh for w > 1). The homogeneous parameters
+  // (x, y) = (sin(i*B), sin(A-i*B)) / sin(A) advance by one equal-weight piece via
+  // the addition formulas, with g = sin(B) / sin(A). The first split is at g / (g + b).
+  // Stop when i*B reaches A, leaving at most one step for the last quad.
+  double g = Math::sqrt(2.0 * r * h / d) * scale;
+  double a = h + w * g;
+  double b = h - w * g;
+  double x = 0.0, y = 1.0;
+  double nx = g, ny = b;
+
+  Quad q;
+  q[0] = curve[0];
+  while (ny > 0.0) {
+    if (BL_UNLIKELY(!(ny < y))) {
+      return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
+    }
+
+    // Project the blossoms of the original conic. Normalize explicitly to avoid accumulating
+    // drift in the points over many steps.
+    double c0 = y * ny;
+    double c1 = w * (x * ny + y * nx);
+    double c2 = x * nx;
+    double p0 = ny * ny;
+    double p1 = w * (2.0 * nx * ny);
+    double p2 = nx * nx;
+    q[1] = (curve[0] * c0 + curve[1] * c1 + curve[2] * c2) / (c0 + c1 + c2);
+    q[2] = (curve[0] * p0 + curve[1] * p1 + curve[2] * p2) / (p0 + p1 + p2);
+    BL_PROPAGATE(callback(q));
+
+    q[0] = q[2];
+    x = nx;
+    y = ny;
+    nx = a * x + g * y;
+    ny = b * y - g * x;
+  }
+
+  // Finish at (1, 0), preserving the exact endpoint and final tangent.
+  q[1] = (curve[1] * (w * y) + curve[2] * x) / (w * y + x);
+  q[2] = curve[2];
+  return callback(q);
 }
 
 static constexpr uint32_t kMaxConicQuadDepth = 5;
