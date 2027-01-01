@@ -219,6 +219,10 @@ set(BLEND2D_SRC_LIST
   blend2d/core/path_test.cpp
   blend2d/core/path.h
   blend2d/core/path_p.h
+  blend2d/core/path_on_path.cpp
+  blend2d/core/path_on_path_test.cpp
+  blend2d/core/path_on_path.h
+  blend2d/core/path_on_path_p.h
   blend2d/core/pattern.cpp
   blend2d/core/pattern_test.cpp
   blend2d/core/pattern.h

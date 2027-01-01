@@ -19,6 +19,7 @@
 #include <blend2d/core/image_p.h>
 #include <blend2d/core/object_layer_p.h>
 #include <blend2d/core/path_p.h>
+#include <blend2d/core/path_on_path_p.h>
 #include <blend2d/core/pattern_p.h>
 #include <blend2d/core/runtime_p.h>
 #include <blend2d/core/string_p.h>
@@ -304,15 +305,13 @@ BLResult bl_object_free_dynamic(BLObjectCore* self, void* impl_ptr) noexcept {
     case BL_OBJECT_TYPE_IMAGE                  : return free_object_t<BLImageCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_PATH_D                 : return free_object_t<BLPathCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_STROKE_OPTIONS         : return free_object_t<BLStrokeOptionsCore>(self, impl_ptr);
+    case BL_OBJECT_TYPE_PATH_ON_PATH           : return free_object_t<BLPathOnPathCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_FONT                   : return free_object_t<BLFontCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_FONT_FEATURE_SETTINGS  : return free_object_t<BLFontFeatureSettingsCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_FONT_VARIATION_SETTINGS: return free_object_t<BLFontVariationSettingsCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_GRADIENT               : return free_object_t<BLGradientCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_PATTERN                : return free_object_t<BLPatternCore>(self, impl_ptr);
     case BL_OBJECT_TYPE_GLYPH_BUFFER           : return free_object_t<BLGlyphBufferCore>(self, impl_ptr);
-
-    // TODO: [STAGING] - IN PREPARATION
-    // case BL_OBJECT_TYPE_PATH_EFFECT            : return free_object_t<BLPathEffectCore>(self, impl_ptr);
 
     default: {
       if (type >= BL_OBJECT_TYPE_MIN_VIRTUAL) {

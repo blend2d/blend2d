@@ -213,6 +213,7 @@ BL_HIDDEN void bl_array_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_string_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_transform_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_path_rt_init(BLRuntimeContext* rt) noexcept;
+BL_HIDDEN void bl_path_on_path_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_stroke_options_rt_init(BLRuntimeContext* rt) noexcept;
 BL_HIDDEN void bl_image_rt_init(BLRuntimeContext* rt) noexcept;
 

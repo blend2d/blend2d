@@ -149,6 +149,7 @@
 //!   - \ref BLStrokeCapPosition - stroke cap position (can be specified separately)
 //!   - \ref BLStrokeJoin - stroke join option
 //!   - \ref BLStrokeTransformOrder - the order of a transformation when rendering a stroked path or geometry
+//!   - \ref BLPathOnPath - path effect to lay one path on another.
 //!
 //! ### Lightweight Geometries and Structs
 //!
@@ -903,6 +904,10 @@ BL_FORWARD_DECLARE_STRUCT_X(PathPosition)
 BL_FORWARD_DECLARE_STRUCT_X(PathRegion)
 BL_FORWARD_DECLARE_STRUCT_X(PathView)
 
+BL_FORWARD_DECLARE_CLASS_X(PathOnPath)
+BL_FORWARD_DECLARE_STRUCT_C(PathOnPathCore)
+BL_FORWARD_DECLARE_STRUCT_C(PathOnPathImpl)
+
 BL_FORWARD_DECLARE_CLASS_X(StrokeOptions)
 BL_FORWARD_DECLARE_STRUCT_C(StrokeOptionsCore)
 
@@ -1552,6 +1557,7 @@ BL_DEFINE_OBJECT_TRAITS(BLImageCodec           , kTypeNoFlags)
 BL_DEFINE_OBJECT_TRAITS(BLImageDecoder         , kTypeNoFlags)
 BL_DEFINE_OBJECT_TRAITS(BLImageEncoder         , kTypeNoFlags)
 BL_DEFINE_OBJECT_TRAITS(BLPath                 , kTypeNoFlags)
+BL_DEFINE_OBJECT_TRAITS(BLPathOnPath           , kTypeNoFlags)
 BL_DEFINE_OBJECT_TRAITS(BLPattern              , kTypeFlagStyle)
 BL_DEFINE_OBJECT_TRAITS(BLString               , kTypeNoFlags)
 BL_DEFINE_OBJECT_TRAITS(BLCoverageSet          , kTypeNoFlags)

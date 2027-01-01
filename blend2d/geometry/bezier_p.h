@@ -428,11 +428,10 @@ static BL_INLINE double quad_interpolate_at_length(QuadRef curve, double d) noex
 
 //! Returns the parameter `t` at which the quadratic `curve` reaches arc length `length` from its start.
 //! The curve must satisfy the same angle bound as required by `quad_length()`.
-static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length) noexcept {
+static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length, double total_length) noexcept {
   if (!(length > 0.0))
     return 0.0;
 
-  double total_length = quad_length(curve);
   if (length >= total_length)
     return 1.0;
 
@@ -469,6 +468,10 @@ static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length) n
   }
 
   return t;
+}
+
+static BL_INLINE double quad_parameter_at_length(QuadRef curve, double length) noexcept {
+  return quad_parameter_at_length(curve, length, quad_length(curve));
 }
 
 static BL_INLINE BLPoint* quad_split_with_ts(QuadRef curve, BLPoint* out, Span<const double> ts) noexcept {
@@ -632,10 +635,10 @@ struct Cubic {
 
   template<typename U>
   BL_INLINE_NODEBUG Cubic(const Cubic<U>& other) noexcept
-    : vtx{other.vtx[0], other.vtx[1], other.vtx[2]} {}
+    : vtx{other.vtx[0], other.vtx[1], other.vtx[2], other.vtx[3]} {}
 
   BL_INLINE_NODEBUG explicit Cubic(const Vertex* arr) noexcept
-    : vtx{arr[0], arr[1], arr[2]} {}
+    : vtx{arr[0], arr[1], arr[2], arr[3]} {}
 
   BL_INLINE_NODEBUG Cubic(const Vertex& p0, const Vertex& p1, const Vertex& p2, const Vertex& p3) noexcept
     : vtx{p0, p1, p2, p3} {}

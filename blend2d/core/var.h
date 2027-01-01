@@ -317,6 +317,8 @@ public:
   [[nodiscard]] BL_INLINE_NODEBUG bool is_path() const noexcept { return _d.is_path(); }
   //! Tests whether this `BLVar` instance represents `BLStrokeOptions`.
   [[nodiscard]] BL_INLINE_NODEBUG bool is_stroke_options() const noexcept { return _d.is_stroke_options(); }
+  //! Tests whether this `BLVar` instance represents `BLPathOnPath`.
+  [[nodiscard]] BL_INLINE_NODEBUG bool is_path_on_path() const noexcept { return _d.is_path_on_path(); }
 
   //! Tests whether this `BLVar` instance represents `BLImage`.
   [[nodiscard]] BL_INLINE_NODEBUG bool is_image() const noexcept { return _d.is_image(); }
@@ -355,8 +357,6 @@ public:
 
   //! Tests whether this `BLVar` instance represents `BLContext`.
   [[nodiscard]] BL_INLINE_NODEBUG bool is_context() const noexcept { return _d.is_context(); }
-  //! Tests whether this `BLVar` instance represents `BLPathEffect`.
-  [[nodiscard]] BL_INLINE_NODEBUG bool is_path_effect() const noexcept { return _d.is_path_effect(); }
   //! Tests whether this `BLVar` instance represents `BLImageCodec`.
   [[nodiscard]] BL_INLINE_NODEBUG bool is_image_codec() const noexcept { return _d.is_image_codec(); }
   //! Tests whether this `BLVar` instance represents `BLImageDecoder`.

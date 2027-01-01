@@ -15,6 +15,16 @@
 
 namespace bl::Geometry::Tests {
 
+TEST_CASE(geometry_cubic_copy) {
+  const BLPoint points[] = {BLPoint(1, 2), BLPoint(3, 4), BLPoint(5, 6), BLPoint(7, 8)};
+  Cubic<BLPoint> from_points(points);
+  Cubic<BLPoint> from_ref(cubic_ref(points));
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_EQ(from_points[i], points[i]);
+    EXPECT_EQ(from_ref[i], points[i]);
+  }
+}
+
 TEST_CASE(geometry_quad_parameter_at_angle) {
   // For B'(t) = (1, +/-4*t), tan(angle(B'(0), B'(t))) = 4*t.
   for (double sign : {-1.0, 1.0}) {
