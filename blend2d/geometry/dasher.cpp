@@ -169,24 +169,10 @@ public:
 
     Quad q(curve.vtx);
     for (;;) {
-      if (!(t > 0.0 && t < 1.0)) {
-        return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
-      }
-
-      Quad before, after;
-      quad_split(q, before, after, t);
-      if (cross(q[1] - q[0], q[2] - q[1]) == 0.0) {
-        // The angle step of a collinear reversal is its stationary point. Keep both endpoint
-        // tangents exactly zero so rounding cannot introduce another tiny reversal after the split.
-        before[1] = before[2];
-        after[1] = after[0];
-      }
-      if (after[0] == q[0] && after[1] == q[1]) {
-        return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
-      }
+      Quad before;
+      BL_PROPAGATE(quad_split_at_angle(q, before, q, t));
       BL_PROPAGATE(quad_simple(before));
 
-      q = after;
       t = quad_parameter_at_angle(q, _angle_param);
       if (t >= 1.0) {
         return quad_simple(q);
@@ -213,7 +199,7 @@ public:
         return BL_SUCCESS;
       }
 
-      double t = quad_parameter_at_length(q, _remaining);
+      double t = quad_parameter_at_length(q, _remaining, remaining_length);
       if (!(t > 0.0 && t < 1.0)) {
         return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
       }
@@ -308,7 +294,14 @@ public:
 
         case BL_PATH_CMD_CUBIC: {
           Cubic c(p, it.vertex(0), it.vertex(1), it.vertex(2));
-          BL_PROPAGATE(approximate_cubic_with_quads(c, _tolerance, dash_quad));
+          // Coincident endpoint handles trace the chord monotonically. Splitting such a cubic
+          // can introduce a tiny spurious reversal at either stationary endpoint.
+          if (c[0] == c[1] && c[2] == c[3]) {
+            BL_PROPAGATE(line(c[0], c[3]));
+          }
+          else {
+            BL_PROPAGATE(approximate_cubic_with_quads(c, _tolerance, dash_quad));
+          }
           p = c[3];
           it.advance<BL_PATH_CMD_CUBIC>();
           break;

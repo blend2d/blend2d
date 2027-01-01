@@ -32,17 +32,6 @@ using Math::lerp;
 
 static BL_INLINE_NODEBUG bool is_zero(const BLPoint& p) noexcept { return (p.x == 0) & (p.y == 0); }
 
-//! \name Geometry Type Size
-//! \{
-
-static BL_INLINE bool is_simple_geometry_type(uint32_t geometry_type) noexcept {
-  return geometry_type <= BL_GEOMETRY_TYPE_SIMPLE_LAST;
-}
-
-BL_HIDDEN extern const LookupTable<uint8_t, BL_GEOMETRY_TYPE_SIMPLE_LAST + 1> geometry_type_size_table;
-
-//! \}
-
 //! \name Validity Checks
 //! \{
 
@@ -81,26 +70,6 @@ static BL_INLINE double length(const BLPoint& a, const BLPoint& b) noexcept { re
 
 static BL_INLINE BLPoint normal(const BLPoint& v) noexcept { return BLPoint(-v.y, v.x); }
 static BL_INLINE BLPoint unit_vector(const BLPoint& v) noexcept { return v / magnitude(v); }
-
-static BL_INLINE BLPoint line_vector_intersection(const BLPoint& p0, const BLPoint& v0, const BLPoint& p1, const BLPoint& v1) noexcept {
-  return p0 + cross(p1 - p0, v1) / cross(v0, v1) * v0;
-}
-
-//! Same as `line_vector_intersection()`, but returns `fallback` when directions `v0` and `v1` are (near)
-//! parallel - the intersection is then undefined (parallel) or numerically explosive (nearly parallel),
-//! including the exactly-collinear `0 / 0` case that would otherwise yield a NaN.
-static BL_INLINE BLPoint line_vector_intersection_safe(const BLPoint& p0, const BLPoint& v0, const BLPoint& p1, const BLPoint& v1, const BLPoint& fallback) noexcept {
-  double den = cross(v0, v1);
-
-  // Scale-invariant parallelism test: |den| = |v0|*|v1|*|sin(theta)|, so comparing `den^2` against
-  // `eps^2 * |v0|^2 * |v1|^2` rejects everything within ~`eps` radians of parallel without a sqrt.
-  constexpr double parallel_eps_sq = 1e-12;
-  if (den * den <= parallel_eps_sq * magnitude_squared(v0) * magnitude_squared(v1)) {
-    return fallback;
-  }
-
-  return p0 + cross(p1 - p0, v1) / den * v0;
-}
 
 static BL_INLINE double conic_normalized_weight(double w0, double w1, double w2) noexcept {
   return w1 / Math::sqrt(w0 * w2);

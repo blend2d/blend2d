@@ -335,6 +335,26 @@ TEST_CASE(geometry_dasher_conic_extreme_weights) {
   }
 }
 
+TEST_CASE(geometry_dasher_cubic_chord) {
+  BLPath cubic, chord;
+  BLPoint start(508.25, 508.75);
+  EXPECT_OK(cubic.move_to(start));
+  EXPECT_OK(chord.move_to(start));
+  for (BLPoint end : {BLPoint(515.6, 511.3), BLPoint(508.8, 509.9), BLPoint(831.4, 745.25)}) {
+    EXPECT_OK(cubic.cubic_to(start, end, end));
+    EXPECT_OK(chord.line_to(end));
+    start = end;
+  }
+
+  BLStrokeOptions options;
+  const float dashes[] = {16.0f, 8.0f};
+  EXPECT_OK(options.set_dash_array(dashes, BL_ARRAY_SIZE(dashes)));
+  BLPath actual, expected;
+  EXPECT_OK(dash_path(cubic.view(), options, bl_default_approximation_options, actual, nullptr, nullptr));
+  EXPECT_OK(dash_path(chord.view(), options, bl_default_approximation_options, expected, nullptr, nullptr));
+  EXPECT_TRUE(actual.equals(expected));
+}
+
 TEST_CASE(geometry_dasher_curve_conversion) {
   BLStrokeOptions options;
   const float dashes[] = {1000.0f, 1.0f};

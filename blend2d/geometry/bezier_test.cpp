@@ -9,6 +9,7 @@
 #include <blend2d/geometry/bezier_p.h>
 
 #include <initializer_list>
+#include <limits>
 
 // Geometry - Bezier - Tests
 // =========================
@@ -23,6 +24,95 @@ TEST_CASE(geometry_cubic_copy) {
     EXPECT_EQ(from_points[i], points[i]);
     EXPECT_EQ(from_ref[i], points[i]);
   }
+}
+
+TEST_CASE(geometry_cubic_approximation) {
+  // The x coordinate is linear, so each emitted point can be checked against the
+  // original curve without assuming a particular subdivision count.
+  constexpr double tolerance = 0.05;
+  for (double size : {1.0, 1000.0, 10000.0, 1e6}) {
+    Cubic c(0.0, 0.0, size / 3.0, 0.0, size * (2.0 / 3.0), size, size, size);
+    BLPoint last = c[0];
+    double max_error = 0.0;
+    BLResult result = approximate_cubic_with_quads(c, tolerance, [&](QuadRef q) noexcept -> BLResult {
+      EXPECT_EQ(q[0], last);
+      for (uint32_t i = 1; i < 12; i++) {
+        BLPoint p = quad_evaluate_precise(q, double(i) / 12.0);
+        double t = p.x / size;
+        max_error = bl_max(max_error, bl_abs(p.y - size * t * t * (3.0 - 2.0 * t)));
+      }
+      last = q[2];
+      return BL_SUCCESS;
+    });
+    EXPECT_OK(result);
+    EXPECT_EQ(last, c[3]);
+    EXPECT_LE(max_error, tolerance + size * 1e-14);
+  }
+
+  // With a stationary endpoint, compare the curves at matching quadratic coefficients.
+  Cubic c(0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 12.0, 2.0);
+  for (uint32_t reverse = 0; reverse < 2; reverse++) {
+    BLPoint q[5];
+    approximate_cubic_with_two_quads(c, q);
+    EXPECT_EQ(q[reverse ? 3 : 1], BLPoint(1.0, 0.0));
+    for (uint32_t i = 0; i <= 32; i++) {
+      double s = double(i) / 32.0;
+      double t = 0.5 * Math::sqrt(s * (2.0 + s) / 3.0);
+      BLPoint p = quad_evaluate_precise(quad_ref(q + reverse * 2u), reverse ? 1.0 - s : s);
+      EXPECT_LE(length(p, cubic_evaluate_precise(c, reverse ? 1.0 - t : t)), 2.0 / 54.0);
+    }
+    axl::swap(c[0], c[3]);
+    axl::swap(c[1], c[2]);
+  }
+
+  uint32_t calls = 0;
+  auto stop = [&](QuadRef) noexcept -> BLResult {
+    calls++;
+    return BL_ERROR_INVALID_STATE;
+  };
+  EXPECT_EQ(approximate_cubic_with_quads(c, 0.0, stop), BL_ERROR_INVALID_VALUE);
+  EXPECT_EQ(calls, 0u);
+  EXPECT_EQ(approximate_cubic_with_quads(c, tolerance, stop), BL_ERROR_INVALID_STATE);
+  EXPECT_EQ(calls, 1u);
+  EXPECT_EQ(approximate_cubic_with_quads(c, 1e-30, stop), BL_ERROR_INVALID_STATE);
+  EXPECT_EQ(calls, 2u);
+}
+
+TEST_CASE(geometry_cubic_approximation_limit) {
+  // At tolerance 1, |A| = 54*n^3 requests exactly n pieces. Even if the ratio
+  // overflows, the last quadratic must still end at the original endpoint.
+  for (uint32_t n : {255u, 256u, 257u}) {
+    Cubic c(0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 54.0 * n * n * n);
+    for (double tolerance : {1.0, std::numeric_limits<double>::min()}) {
+      uint32_t calls = 0;
+      BLPoint last = c[0];
+      BLResult result = approximate_cubic_with_quads(c, tolerance, [&](QuadRef q) noexcept -> BLResult {
+        EXPECT_EQ(q[0], last);
+        EXPECT_GT(q[2].x, q[0].x);
+        last = q[2];
+        calls++;
+        return BL_SUCCESS;
+      });
+      EXPECT_OK(result);
+      EXPECT_EQ(calls, tolerance == 1.0 && n == 255u ? 510u : 512u);
+      EXPECT_EQ(last, c[3]);
+    }
+  }
+}
+
+TEST_CASE(geometry_cubic_stationary_endpoints) {
+  // Dragon contains repeated handles that round by one ulp on subdivision. They must
+  // neither create a near-endpoint cusp nor introduce a spurious direction when split.
+  Cubic c(510.583448, 510.236592, 510.589448, 510.236592, 510.591784, 510.234376, 510.591784, 510.234376);
+  EXPECT_EQ(cubic_parameter_at_cusp(c), 0.0);
+
+  Cubic stationary(205.966848, 501.76256, 205.966848, 501.76256, 209.12384, 451.004928, 222.093312, 398.347776);
+  Cubic before, after;
+  cubic_split(stationary, before, after, 1.0 / 3.0);
+  EXPECT_EQ(before[0], before[1]);
+  Cubic reversed(stationary[3], stationary[2], stationary[1], stationary[0]);
+  cubic_split(reversed, before, after, 1.0 / 3.0);
+  EXPECT_EQ(after[2], after[3]);
 }
 
 TEST_CASE(geometry_quad_parameter_at_angle) {
@@ -70,7 +160,19 @@ TEST_CASE(geometry_quad_parameter_at_angle) {
 
   // A straight curve can reverse at a zero derivative, so it must be split at that cusp.
   Quad reversal(0.0, 0.0, 100.0, 0.0, -100.0, 0.0);
-  EXPECT_LE(bl_abs(quad_parameter_at_angle(reversal, 0.2) - 1.0 / 3.0), 1e-14);
+  double t = quad_parameter_at_angle(reversal, 0.2);
+  EXPECT_LE(bl_abs(t - 1.0 / 3.0), 1e-14);
+  Quad before;
+  EXPECT_OK(quad_split_at_angle(reversal, before, reversal, t));
+  EXPECT_EQ(before[1], before[2]);
+  EXPECT_EQ(before[2], reversal[0]);
+  EXPECT_EQ(reversal[0], reversal[1]);
+  EXPECT_EQ(quad_parameter_at_angle(reversal, 0.2), 1.0);
+
+  // An unrepresentable angle step must terminate even when splitting in place.
+  Quad stalled(1.0, 1.0, 2.0, 1.0, 2.0, 2.0);
+  t = quad_parameter_at_angle(stalled, 1e-20);
+  EXPECT_EQ(quad_split_at_angle(stalled, before, stalled, t), BL_ERROR_INVALID_GEOMETRY);
 
   // A zero endpoint derivative has the direction of the other edge and requires no split.
   for (const auto& points : {
@@ -155,6 +257,17 @@ TEST_CASE(geometry_quad_parameter_at_length) {
   for (uint32_t i = 1; i < 10; i++) {
     double fraction = double(i) / 10.0;
     EXPECT_LE(bl_abs(quad_parameter_at_length(curve, 100.0 * fraction) - Math::sqrt(fraction)), 1e-10);
+  }
+}
+
+TEST_CASE(geometry_quad_length_translation) {
+  Quad q(0.0, 0.0, 40.0, 5.0, 100.0, 20.0);
+  double target = 0.3 * quad_length(q);
+  double t = quad_parameter_at_length(q, target);
+  for (double offset : {1e6, 1e9, 1e12}) {
+    BLPoint v(offset, offset);
+    Quad shifted(q[0] + v, q[1] + v, q[2] + v);
+    EXPECT_LE(bl_abs(quad_parameter_at_length(shifted, target) - t), 1e-13);
   }
 }
 

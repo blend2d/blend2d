@@ -73,12 +73,132 @@ static void test_stroked_path_invalid_geometry(bool dashed) noexcept {
   }
 }
 
+TEST_CASE(geometry_stroke_single_dash) {
+  BLPath input, single, pair;
+  EXPECT_OK(input.move_to(0.0, 0.0));
+  EXPECT_OK(input.line_to(20.0, 0.0));
+  BLStrokeOptions options;
+  const float dashes[] = {5.0f, 5.0f};
+  EXPECT_OK(options.set_dash_array(dashes, 1));
+  EXPECT_OK(single.add_stroked_path(input, options, bl_default_approximation_options));
+  EXPECT_OK(options.set_dash_array(dashes, 2));
+  EXPECT_OK(pair.add_stroked_path(input, options, bl_default_approximation_options));
+  EXPECT_TRUE(single.equals(pair));
+  EXPECT_EQ(single.hit_test(BLPoint(2.5, 0.0), BL_FILL_RULE_NON_ZERO), BL_HIT_TEST_IN);
+  EXPECT_EQ(single.hit_test(BLPoint(7.5, 0.0), BL_FILL_RULE_NON_ZERO), BL_HIT_TEST_OUT);
+
+  const float zero[] = {0.0f};
+  EXPECT_OK(options.set_dash_array(zero, 1));
+  EXPECT_EQ(single.add_stroked_path(input, options, bl_default_approximation_options), BL_ERROR_INVALID_VALUE);
+}
+
+TEST_CASE(geometry_stroke_point_dashes) {
+  BLPath input, dots, butt;
+  EXPECT_OK(input.move_to(0.0, 0.0));
+  EXPECT_OK(input.line_to(20.0, 0.0));
+  BLStrokeOptions options;
+  EXPECT_OK(options.set_width(2.0f));
+  EXPECT_OK(options.set_caps(BL_STROKE_CAP_ROUND));
+
+  const float points[] = {0.0f, 5.0f};
+  EXPECT_OK(options.set_dash_array(points, 2));
+  EXPECT_OK(dots.add_stroked_path(input, options, bl_default_approximation_options));
+  for (uint32_t i = 0; i <= 4; i++) {
+    double x = double(i) * 5.0;
+    EXPECT_EQ(dots.hit_test(BLPoint(x, 0.0), BL_FILL_RULE_NON_ZERO), BL_HIT_TEST_IN);
+    EXPECT_EQ(dots.hit_test(BLPoint(x + 2.5, 0.0), BL_FILL_RULE_NON_ZERO), BL_HIT_TEST_OUT);
+  }
+  EXPECT_OK(options.set_caps(BL_STROKE_CAP_BUTT));
+  EXPECT_OK(butt.add_stroked_path(input, options, bl_default_approximation_options));
+  EXPECT_TRUE(butt.is_empty());
+
+  // An undashed segment without a direction is still skipped.
+  BLPath point, solid;
+  EXPECT_OK(point.move_to(1.0, 1.0));
+  EXPECT_OK(point.line_to(1.0, 1.0));
+  EXPECT_OK(options.reset_dash_array());
+  EXPECT_OK(options.set_caps(BL_STROKE_CAP_ROUND));
+  EXPECT_OK(solid.add_stroked_path(point, options, bl_default_approximation_options));
+  EXPECT_TRUE(solid.is_empty());
+}
+
 TEST_CASE(geometry_stroke_invalid_geometry) {
   test_stroked_path_invalid_geometry(false);
 }
 
 TEST_CASE(geometry_stroke_dashed_invalid_geometry) {
   test_stroked_path_invalid_geometry(true);
+}
+
+TEST_CASE(geometry_stroke_cubic_off_center_cusp) {
+  // Both curves reverse at the origin with a horizontal tangent. The second cusp parameter (1/5)
+  // cannot be represented exactly, so the two split handles can differ from the cusp by rounding.
+  const BLPoint curves[][4] = {
+    {{3, -3}, {-5, 9}, {3, -27}, {27, 81}},  // (48*(t-1/4)^2, 192*(t-1/4)^3)
+    {{3, -1}, {-7, 4}, {8, -16}, {48, 64}}  // (3*(5*t-1)^2, (5*t-1)^3)
+  };
+  BLStrokeOptions options;
+  EXPECT_OK(options.set_width(2.0f));
+  EXPECT_OK(options.set_join(BL_STROKE_JOIN_ROUND));
+
+  for (const auto& p : curves) {
+    for (uint32_t reverse = 0; reverse < 2; reverse++) {
+      BLPath input, outline;
+      EXPECT_OK(input.move_to(p[reverse ? 3 : 0]));
+      EXPECT_OK(input.cubic_to(p[reverse ? 2 : 1], p[reverse ? 1 : 2], p[reverse ? 0 : 3]));
+      EXPECT_OK(outline.add_stroked_path(input, options, bl_default_approximation_options));
+
+      // The midpoint of the round join must be one radius to the left of the cusp in either direction.
+      bool found = false;
+      for (size_t j = 0; j < outline.vertex_count(); j++) {
+        found |= length_squared(outline.vertex_data()[j], BLPoint(-1.0, 0.0)) < 1e-20;
+      }
+      EXPECT_TRUE(found);
+    }
+  }
+
+  Cubic near_cusp(curves[1]);
+  near_cusp[1].y += 1e-6;
+  EXPECT_EQ(cubic_parameter_at_cusp(near_cusp), 0.0);
+}
+
+TEST_CASE(geometry_stroke_cubic_approximation_limit) {
+  // At this scale both sides of the cusp at t=1/4 exceed the budget on their own,
+  // and the offset needs no additional subdivision. Each side of the outline
+  // should therefore contain 128 + 384 quadratics, reversed on the return path.
+  constexpr double scale = 16777216.0;
+  Cubic c(3, -3, -5, 9, 3, -27, 27, 81);
+  BLStrokeOptions options;
+  EXPECT_OK(options.set_width(2.0f));
+  EXPECT_OK(options.set_join(BL_STROKE_JOIN_ROUND));
+
+  for (uint32_t reverse = 0; reverse < 2; reverse++) {
+    BLPath input, outline;
+    EXPECT_OK(input.move_to(c[0] * scale));
+    EXPECT_OK(input.cubic_to(c[1] * scale, c[2] * scale, c[3] * scale));
+    EXPECT_OK(outline.add_stroked_path(input, options, bl_default_approximation_options));
+
+    uint32_t quads = 0;
+    uint32_t first_run = 0;
+    PathIterator it(outline.view());
+    while (it.has_command()) {
+      if (it.is_quad_to()) {
+        quads++;
+      }
+      else if (!first_run) {
+        first_run = quads;
+      }
+
+      if (it.is_conic_to())
+        it.advance<BL_PATH_CMD_CONIC>();
+      else
+        it.advance_non_conic(it.command());
+    }
+    EXPECT_EQ(first_run, reverse ? 384u : 128u);
+    EXPECT_EQ(quads, 2u * 512u);
+    axl::swap(c[0], c[3]);
+    axl::swap(c[1], c[2]);
+  }
 }
 
 TEST_CASE(geometry_stroke_cubic_degenerate_quad) {

@@ -21,6 +21,7 @@
 #include <blend2d/core/string_p.h>
 #include <blend2d/core/stroke_options_p.h>
 #include <blend2d/core/var_p.h>
+#include <blend2d/geometry/size_table_p.h>
 #include <blend2d/geometry/stroke_p.h>
 #include <blend2d/pipeline/pipe_runtime_p.h>
 #include <blend2d/pixelops/scalar_p.h>

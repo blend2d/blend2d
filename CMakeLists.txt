@@ -335,7 +335,6 @@ set(BLEND2D_SRC_LIST
   blend2d/geometry/stroke.cpp
   blend2d/geometry/stroke_test.cpp
   blend2d/geometry/stroke_p.h
-  blend2d/geometry/tolerance_p.h
 
   blend2d/opentype/ot_cff.cpp
   blend2d/opentype/ot_cff_test.cpp

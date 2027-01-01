@@ -185,8 +185,7 @@ static double parameter_at_x(Geometry::QuadRef quad, bool is_line, double x) noe
   }
 
   double a = bl_clamp((quad[1].x - quad[0].x) / width, 0.0, 1.0);
-  double b = 1.0 - a;
-  return d / (a + Math::sqrt(Math::lerp(a * a, b * b, d)));
+  return Geometry::quad_invert_monotone(a, d);
 }
 
 template<typename Callback>
@@ -404,23 +403,10 @@ struct Spine {
       if (t >= 1.0) {
         return add_span(remaining, Geometry::quad_length(remaining), false);
       }
-      if (!(t > 0.0)) {
-        return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
-      }
 
-      Geometry::Quad before, after;
-      Geometry::quad_split(remaining, before, after, t);
-      if (Geometry::cross(remaining[1] - remaining[0], remaining[2] - remaining[1]) == 0.0) {
-        // At a collinear reversal, keep the stationary endpoint exact on both pieces.
-        before[1] = before[2];
-        after[1] = after[0];
-      }
-      if (after[0] == remaining[0] && after[1] == remaining[1]) {
-        return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
-      }
-
+      Geometry::Quad before;
+      BL_PROPAGATE(Geometry::quad_split_at_angle(remaining, before, remaining, t));
       BL_PROPAGATE(add_span(before, Geometry::quad_length(before), false));
-      remaining = after;
     }
   }
 
