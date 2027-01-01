@@ -290,6 +290,7 @@ set(BLEND2D_SRC_LIST
   blend2d/codec/qoi_codec.cpp
   blend2d/codec/qoi_codec_p.h
   blend2d/codec/qoi_ops.cpp
+  blend2d/codec/qoi_ops_avx512_v2.cpp
   blend2d/codec/qoi_ops_p.h
 
   blend2d/compression/checksum.cpp
@@ -794,7 +795,7 @@ if (BLEND2D_TARGET_ARCH MATCHES "^(X86|X86_64)$")
     set(BLEND2D_PRIVATE_CFLAGS_SSE4_2 -msse4.2 -mpclmul -mpopcnt)
     set(BLEND2D_PRIVATE_CFLAGS_AVX    -mavx    -mpclmul -mpopcnt)
     set(BLEND2D_PRIVATE_CFLAGS_AVX2   -mavx2   -mpclmul -mpopcnt -mlzcnt -mbmi -mbmi2 -mfma)
-    set(BLEND2D_PRIVATE_CFLAGS_AVX512 -mavx2   -mpclmul -mpopcnt -mlzcnt -mbmi -mbmi2 -mfma -mavx512f -mavx512bw -mavx512dq -mavx512cd -mavx512vl)
+    set(BLEND2D_PRIVATE_CFLAGS_AVX512 -mavx2   -mpclmul -mpopcnt -mlzcnt -mbmi -mbmi2 -mfma -mavx512f -mavx512bw -mavx512dq -mavx512cd -mavx512vl -O3)
     set(BLEND2D_PRIVATE_CFLAGS_AVX512_V2 ${BLEND2D_PRIVATE_CFLAGS_AVX512} -mavx512bitalg -mavx512ifma -mavx512vbmi -mavx512vbmi2 -mavx512vnni -mgfni)
   endif()
 

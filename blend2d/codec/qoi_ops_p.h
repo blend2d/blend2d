@@ -35,7 +35,7 @@ static constexpr uint32_t kQoiHashShiftG = 5u;
 static constexpr uint32_t kQoiHashShiftB = 7u;
 static constexpr uint32_t kQoiHashShiftA = 11u;
 
-static constexpr uint32_t kMaxRunLen = 62;
+static constexpr uint32_t kQoiMaxRunLen = 62u;
 
 // Codecs - Qoi - Hashing
 // ======================
@@ -76,6 +76,11 @@ BLResult qoi_decode_data(uint8_t* dst_row, intptr_t dst_stride, uint32_t w, uint
 uint8_t* qoi_encode_data_a8(uint8_t* BL_RESTRICT dst_data, uint32_t w, uint32_t h, const uint8_t* BL_RESTRICT src_data, intptr_t src_stride) noexcept;
 uint8_t* qoi_encode_data_xrgb32(uint8_t* BL_RESTRICT dst_data, uint32_t w, uint32_t h, const uint8_t* BL_RESTRICT src_data, intptr_t src_stride) noexcept;
 uint8_t* qoi_encode_data_prgb32(uint8_t* BL_RESTRICT dst_data, uint32_t w, uint32_t h, const uint8_t* BL_RESTRICT src_data, intptr_t src_stride) noexcept;
+
+#if BL_TARGET_ARCH_BITS >= 64 && defined(BL_BUILD_OPT_AVX512_V2)
+uint8_t* qoi_encode_data_xrgb32_avx512_v2(uint8_t* BL_RESTRICT dst_data, uint32_t w, uint32_t h, const uint8_t* BL_RESTRICT src_data, intptr_t src_stride) noexcept;
+uint8_t* qoi_encode_data_prgb32_avx512_v2(uint8_t* BL_RESTRICT dst_data, uint32_t w, uint32_t h, const uint8_t* BL_RESTRICT src_data, intptr_t src_stride) noexcept;
+#endif // BL_TARGET_ARCH_BITS >= 64 && BL_BUILD_OPT_AVX512_V2
 
 } // {bl::Qoi}
 

@@ -245,6 +245,13 @@ static BLResult BL_CDECL qoi_encoder_write_frame(BLImageEncoderCore* self, BLArr
         h = 1u;
       }
 
+#if BL_TARGET_ARCH_BITS >= 64 && defined(BL_BUILD_OPT_AVX512_V2)
+      if (w >= 16u && bl_runtime_has_avx512_v2(&bl_runtime_context)) {
+        dst_ptr = qoi_encode_data_xrgb32_avx512_v2(dst_ptr, w, h, src_line, image_data.stride);
+        break;
+      }
+#endif
+
       dst_ptr = qoi_encode_data_xrgb32(dst_ptr, w, h, src_line, image_data.stride);
       break;
 
@@ -254,6 +261,13 @@ static BLResult BL_CDECL qoi_encoder_write_frame(BLImageEncoderCore* self, BLArr
         w *= h;
         h = 1u;
       }
+
+#if BL_TARGET_ARCH_BITS >= 64 && defined(BL_BUILD_OPT_AVX512_V2)
+      if (w >= 16u && bl_runtime_has_avx512_v2(&bl_runtime_context)) {
+        dst_ptr = qoi_encode_data_prgb32_avx512_v2(dst_ptr, w, h, src_line, image_data.stride);
+        break;
+      }
+#endif
 
       dst_ptr = qoi_encode_data_prgb32(dst_ptr, w, h, src_line, image_data.stride);
       break;
