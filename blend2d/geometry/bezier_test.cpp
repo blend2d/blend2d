@@ -291,6 +291,46 @@ TEST_CASE(geometry_quad_length_degenerate) {
   EXPECT_LE(bl_abs(quad_length(before) + quad_length(after) - 500.0 / 3.0), 1e-12);
 }
 
+TEST_CASE(geometry_cubic_split_between) {
+  constexpr double kEpsilon = 1e-10;
+
+  Cubic curve(BLPoint(3.0, 7.0), BLPoint(-40.0, 60.0), BLPoint(90.0, 35.0), BLPoint(12.0, 19.0));
+
+  static constexpr double ranges[][2] = {
+    {0.0, 1.0}, {0.0, 0.3}, {0.3, 1.0}, {0.25, 0.75}, {0.6, 0.6}, {0.9, 0.1}
+  };
+
+  for (const auto& range : ranges) {
+    double t0 = range[0];
+    double t1 = range[1];
+
+    Cubic<BLPoint> part(curve);
+    cubic_split_between(cubic_ref(curve), cubic_out(part), t0, t1);
+
+    // Every point of the part has to be the corresponding point of the curve.
+    for (uint32_t i = 0; i <= 16; i++) {
+      double t = double(i) / 16.0;
+      BLPoint actual = cubic_evaluate_precise(cubic_ref(part), t);
+      BLPoint expected = cubic_evaluate_precise(cubic_ref(curve), Math::lerp(t0, t1, t));
+      EXPECT_LE(length(actual, expected), kEpsilon);
+    }
+
+    // It must be possible to split a curve in place.
+    Cubic<BLPoint> in_place(curve);
+    cubic_split_between(cubic_ref(in_place), cubic_out(in_place), t0, t1);
+    for (size_t i = 0; i < 4; i++) {
+      EXPECT_EQ(in_place.vtx[i], part.vtx[i]);
+    }
+  }
+
+  // The whole curve must not change at all.
+  Cubic<BLPoint> whole(curve);
+  cubic_split_between(cubic_ref(curve), cubic_out(whole), 0.0, 1.0);
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_EQ(whole.vtx[i], curve.vtx[i]);
+  }
+}
+
 // Splitting a conic at `t = 0.5` replaces its weight `w` with `sqrt((1 + w) / 2)`, which is always
 // strictly closer to `1` than `w`. Repeated halving therefore drives a conic of any positive weight
 // towards a parabola (`w == 1`), regardless of whether it started as a hyperbola (`w > 1`) or an
@@ -341,6 +381,41 @@ TEST_CASE(geometry_conic_split) {
     // After enough splits the conic is numerically indistinguishable from a parabola.
     EXPECT_LE(bl_abs(w - 1.0), 1e-9)
       .message("Conic weight failed to converge to 1 from w0=%g (got w=%.17g)", w0, w);
+  }
+}
+
+TEST_CASE(geometry_conic_split_between) {
+  static constexpr double kWeights[] = { 0.125, 0.7071067811865476, 1.0, 2.5, 8.0 };
+  static constexpr double kRanges[][2] = { {0.0, 1.0}, {0.0, 0.3}, {0.3, 1.0}, {0.2, 0.9} };
+
+  for (double w : kWeights) {
+    Conic<BLPoint> curve(BLPoint(3.0, 5.0), BLPoint(80.0, 120.0), BLPoint(130.0, -20.0), w);
+
+    for (const auto& range : kRanges) {
+      double t0 = range[0];
+      double t1 = range[1];
+
+      Conic<BLPoint> part;
+      conic_split_between(conic_ref(curve), conic_out(part), t0, t1);
+
+      // Parameters of the part are not proportional to those of the curve.
+      double ratio = Math::sqrt(conic_weight_at(w, t0) / conic_weight_at(w, t1));
+      for (uint32_t i = 0; i <= 16; i++) {
+        double t = double(i) / 16.0;
+        double u = lerp(t0, t1, t * ratio / (t * ratio + (1.0 - t)));
+        EXPECT_LE(length(eval_conic_precise(part.vtx, part.w, BLPoint(t, t)), eval_conic_precise(curve.vtx, w, BLPoint(u, u))), 1e-9);
+      }
+    }
+
+    // Derivatives match the difference between close points.
+    constexpr double kStep = 1e-6;
+    for (uint32_t i = 1; i < 16; i++) {
+      double t = double(i) / 16.0;
+      BLPoint a = eval_conic_precise(curve.vtx, w, BLPoint(t - kStep, t - kStep));
+      BLPoint b = eval_conic_precise(curve.vtx, w, BLPoint(t + kStep, t + kStep));
+      BLPoint derivative = conic_derivative_at(conic_ref(curve), t);
+      EXPECT_LE(length((b - a) * (0.5 / kStep), derivative), 1e-6 * (1.0 + magnitude(derivative)));
+    }
   }
 }
 

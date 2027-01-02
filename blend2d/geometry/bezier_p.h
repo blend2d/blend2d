@@ -987,6 +987,27 @@ static BL_INLINE void cubic_split_after(CubicRef curve, CubicRefMut b, double t)
   b.vtx[0] = lerp(lerp(p01, p12, t), b.vtx[1], t);
 }
 
+static BL_INLINE void cubic_split_between(CubicRef curve, CubicRefMut out, double t0, double t1) noexcept {
+  BLPoint t0p01(lerp(curve.vtx[0], curve.vtx[1], t0));
+  BLPoint t0p12(lerp(curve.vtx[1], curve.vtx[2], t0));
+  BLPoint t0p23(lerp(curve.vtx[2], curve.vtx[3], t0));
+
+  BLPoint t1p01(lerp(curve.vtx[0], curve.vtx[1], t1));
+  BLPoint t1p12(lerp(curve.vtx[1], curve.vtx[2], t1));
+  BLPoint t1p23(lerp(curve.vtx[2], curve.vtx[3], t1));
+
+  BLPoint t0p012(lerp(t0p01, t0p12, t0));
+  BLPoint t0p123(lerp(t0p12, t0p23, t0));
+
+  BLPoint t1p012(lerp(t1p01, t1p12, t1));
+  BLPoint t1p123(lerp(t1p12, t1p23, t1));
+
+  out.vtx[0] = lerp(t0p012, t0p123, t0);
+  out.vtx[1] = lerp(t0p012, t0p123, t1);
+  out.vtx[2] = lerp(t1p012, t1p123, t0);
+  out.vtx[3] = lerp(t1p012, t1p123, t1);
+}
+
 //! Tests a monotonic cubic with perpendicular, axis-aligned end tangents.
 //!
 //! The three control edges advance in the same quadrant and turn in the same direction. This keeps the
@@ -1394,6 +1415,16 @@ static BL_INLINE ConicDerivativeCoefficients conic_derivative_coefficients(const
   };
 }
 
+//! Returns the weight of a point of a conic, which is 1 at both ends.
+static BL_INLINE double conic_weight_at(double w, double t) noexcept {
+  return 1.0 + 2.0 * (w - 1.0) * t * (1.0 - t);
+}
+
+static BL_INLINE BLPoint conic_derivative_at(ConicRef curve, double t) noexcept {
+  ConicDerivativeCoefficients dc = conic_derivative_coefficients(curve.vtx, curve.w);
+  return ((dc.a * t + dc.b) * t + dc.c) / Math::square(conic_weight_at(curve.w, t));
+}
+
 static BL_INLINE void get_projective_points(const BLPoint p[3], double w, BLPoint out[6]) noexcept {
   BLPoint p0 = p[0];
   BLPoint p1 = p[1];
@@ -1515,6 +1546,27 @@ static BL_INLINE void conic_split(ConicRef curve, ConicRefMut a_out, ConicRefMut
 
   a_out.assign_curve(p0, a_cp, split, conic_normalized_weight(1.0, q01_z, q012_z));
   b_out.assign_curve(split, b_cp, p2, conic_normalized_weight(q012_z, q12_z, 1.0));
+}
+
+// Returns the part of a conic curve between two parameters, which has a standard-form weight as well.
+//
+// NOTE: Unlike for other curves, parameters of the part are not proportional to those of the whole curve.
+static BL_INLINE void conic_split_between(ConicRef curve, ConicRefMut out, double t0, double t1) noexcept {
+  double w = curve.w;
+  BLPoint p0 = curve[0];
+  BLPoint wp1 = curve[1] * w;
+  BLPoint p2 = curve[2];
+
+  auto project = [&](double u, double v, double& z) noexcept -> BLPoint {
+    z = lerp(lerp(1.0, w, u), lerp(w, 1.0, u), v);
+    return lerp(lerp(p0, wp1, u), lerp(wp1, p2, u), v) / z;
+  };
+
+  double z0, z1, z2;
+  BLPoint a = project(t0, t0, z0);
+  BLPoint b = project(t0, t1, z1);
+  BLPoint c = project(t1, t1, z2);
+  out.assign_curve(a, b, c, conic_normalized_weight(z0, z1, z2));
 }
 
 // Splits a conic curve `[p0, p1, p2]` with weight `w` into a spline of conics at the curve's axis extrema.

@@ -278,6 +278,7 @@ BL_API BLResult BL_CDECL bl_path_add_reversed_path(BLPathCore* self, const BLPat
 BL_API BLResult BL_CDECL bl_path_add_reversed_transformed_path(BLPathCore* self, const BLPathCore* other, const BLMatrix2D* transform) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_join_path(BLPathCore* self, const BLPathCore* other) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_add_stroked_path(BLPathCore* self, const BLPathCore* other, const BLStrokeOptionsCore* options, const BLApproximationOptions* approx) BL_NOEXCEPT_C;
+BL_API BLResult BL_CDECL bl_path_combine(BLPathCore* dst, const BLPathCore* a, const BLPathCore* b, BLBooleanOp op, BLFillRule a_fill_rule, BLFillRule b_fill_rule, double tolerance) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_add_vertex_outline_of_path(BLPathCore* self, const BLPathCore* other) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_translate(BLPathCore* self, const BLPoint* p) BL_NOEXCEPT_C;
 BL_API BLResult BL_CDECL bl_path_transform(BLPathCore* self, const BLMatrix2D* m) BL_NOEXCEPT_C;
@@ -1140,6 +1141,60 @@ public:
   //! Adds other `path` to this path.
   BL_INLINE_NODEBUG BLResult add_vertex_outline_of_path(const BLPath& path) noexcept {
     return bl_path_add_vertex_outline_of_path(this, &path);
+  }
+
+  //! \}
+
+  //! \name Boolean Operations
+  //! \{
+
+  //! Combines the areas of this path and `other` using the given boolean `op` and stores the result into this path.
+  //!
+  //! `fill_rule` is used by this path and `other_fill_rule` by `other`. See the static function of the same name for
+  //! details.
+  BL_INLINE_NODEBUG BLResult combine(const BLPathCore& other, BLBooleanOp op, BLFillRule fill_rule, BLFillRule other_fill_rule, double tolerance = 0.0) noexcept {
+    return bl_path_combine(this, this, &other, op, fill_rule, other_fill_rule, tolerance);
+  }
+
+  //! Combines the areas of `a` and `b` using the given boolean `op` and stores the result into `dst`.
+  //!
+  //! Each path has its own fill rule, which decides what is inside of it. Figures that are not closed are closed first, as
+  //! when filling. The content of `dst` is replaced, and it can be the same path as `a` or `b`. All figures of the result
+  //! are closed and don't overlap, so it looks the same with both fill rules. \ref BL_BOOLEAN_OP_COPY ignores `a` and
+  //! returns the area of `b` as such a path.
+  //!
+  //! Intersections are rounded to a grid. `tolerance` is the distance between its points, in the units of the paths. If
+  //! it's zero, 0.01 is used, which is fine for paths in pixels that are not scaled up later. It has to be smaller if
+  //! the paths are in larger units, or only a few units large. For the same relative precision at any size, use the
+  //! size of the bounding box of both paths divided by 20000. A small tolerance costs little, except where outlines
+  //! almost overlap, as curves are only split into lines where something is close to them.
+  //!
+  //! The outline of the result is only accurate up to a few times the tolerance. Corners are moved from the grid to
+  //! where the outlines really cross if that is at most twice the tolerance away, or 100 times where `a` and `b` cross
+  //! at a small angle. Also:
+  //!
+  //!   - Regions and gaps between the outlines of `a` and `b` are removed if they are not wider than 4 times the tolerance
+  //!     anywhere, as they are usually left over where the outlines are meant to be the same. Except for regions of \ref
+  //!     BL_BOOLEAN_OP_OR, and those that are not thin compared to the figures they come from. This also removes thin parts
+  //!     that were intended, use a smaller tolerance to keep them.
+  //!   - Curves keep their type, so circles, ellipses, arcs, and rounded rectangles still consist of conics. Except for
+  //!     curves that turn back on a straight line, which are replaced by lines. Conics with a weight that is less than 1/8
+  //!     or more than 8 are split into several ones.
+  //!   - Lines and curves that were not cut are usually the same as before, but they can start at another vertex and go in the
+  //!     other direction.
+  //!
+  //! Returns one of the following errors, and then `dst` is unchanged:
+  //!
+  //!   - \ref BL_ERROR_INVALID_VALUE if `op` or a fill rule is not valid, or if `tolerance` is not finite, or less than
+  //!     `1e-150` and not zero.
+  //!   - \ref BL_ERROR_INVALID_GEOMETRY if a path has a figure that doesn't start with a move, a coordinate that is not
+  //!     finite or further than `1e14 * tolerance` from zero, or a conic with a weight that is not positive.
+  //!   - \ref BL_ERROR_OUT_OF_MEMORY if there is not enough memory.
+  //!
+  //! \note Close to the largest coordinates, from about `1e13 * tolerance`, a figure of the result can be left open in rare
+  //! cases, and then a part of its outline is missing.
+  static BL_INLINE_NODEBUG BLResult combine(BLPathCore& dst, const BLPathCore& a, const BLPathCore& b, BLBooleanOp op, BLFillRule a_fill_rule, BLFillRule b_fill_rule, double tolerance = 0.0) noexcept {
+    return bl_path_combine(&dst, &a, &b, op, a_fill_rule, b_fill_rule, tolerance);
   }
 
   //! \}

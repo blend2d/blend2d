@@ -87,6 +87,8 @@ set(BLEND2D_AXL_SRC
   blend2d/axl/arena_pool_p.h
   blend2d/axl/arena_tree_test.cpp
   blend2d/axl/arena_tree_p.h
+  blend2d/axl/arena_vector_test.cpp
+  blend2d/axl/arena_vector_p.h
   blend2d/axl/bitops_test.cpp
   blend2d/axl/bitops_p.h
   blend2d/axl/bit_set_ops.h
@@ -219,6 +221,10 @@ set(BLEND2D_SRC_LIST
   blend2d/core/path_test.cpp
   blend2d/core/path.h
   blend2d/core/path_p.h
+  blend2d/core/path_boolean.cpp
+  blend2d/core/path_boolean_test.cpp
+  blend2d/core/path_boolean_test_p.h
+  blend2d/core/path_boolean_p.h
   blend2d/core/path_on_path.cpp
   blend2d/core/path_on_path_test.cpp
   blend2d/core/path_on_path.h
@@ -330,8 +336,13 @@ set(BLEND2D_SRC_LIST
   blend2d/geometry/dasher_test.cpp
   blend2d/geometry/intersect_test.cpp
   blend2d/geometry/intersect_p.h
+  blend2d/geometry/path_graph.cpp
+  blend2d/geometry/path_graph_p.h
   blend2d/geometry/size_table.cpp
   blend2d/geometry/size_table_p.h
+  blend2d/geometry/snap_round.cpp
+  blend2d/geometry/snap_round_test.cpp
+  blend2d/geometry/snap_round_p.h
   blend2d/geometry/stroke.cpp
   blend2d/geometry/stroke_test.cpp
   blend2d/geometry/stroke_p.h
