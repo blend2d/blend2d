@@ -24,6 +24,10 @@ static constexpr double kMaxFlattenSteps = 1024;
 //! more than that.
 static constexpr uint32_t kMaxCubicDepth = 12;
 
+//! Halving a conic divides the error of a quad by about 16, so this is only reached if the tolerance is too small for the
+//! precision of a double.
+static constexpr uint32_t kMaxConicDepth = 12;
+
 //! How far apart two pieces have to be to replace them by lines, in pixels per axis. Otherwise a pixel of one could
 //! touch the line of the other, which would then be split somewhere else than the curve.
 static constexpr double kMinGap = 2.0 * kPixelReach;
@@ -67,7 +71,7 @@ static constexpr size_t kMaxChecksPerVertex = 512;
 //! Guesses for Newton's method are close, so it converges in 2 or 3 steps.
 static constexpr uint32_t kMaxNewtonSteps = 8;
 
-//! Radix sort is not worth it for fewer events.
+//! Radix sort is not worth it for fewer items, as it always has to go over all of its counters.
 static constexpr size_t kMinRadixSortSize = 1024;
 
 // bl::Geometry::SnapRound - Utilities
@@ -101,15 +105,43 @@ static BL_INLINE BLBox quad_bounding_box(QuadRef quad) noexcept {
   return box;
 }
 
-double closest_time(const BLPoint* vtx, const BLPoint& p, double t) noexcept {
+//! Overloads for code that handles cubics and conics alike. All other curves can be converted to cubics.
+static BL_INLINE BLPoint evaluate(CubicRef cubic, double t) noexcept { return cubic_evaluate_precise(cubic, t); }
+static BL_INLINE BLPoint evaluate(ConicRef conic, double t) noexcept { return eval_conic_precise(conic.vtx, conic.w, BLPoint(t, t)); }
+
+static BL_INLINE BLPoint derivative_at(CubicRef cubic, double t) noexcept { return cubic_derivative(cubic.vtx, t); }
+static BL_INLINE BLPoint derivative_at(ConicRef conic, double t) noexcept { return conic_derivative_at(conic, t); }
+
+static BL_INLINE const BLPoint& last_vertex(CubicRef cubic) noexcept { return cubic.vtx[3]; }
+static BL_INLINE const BLPoint& last_vertex(ConicRef conic) noexcept { return conic.vtx[2]; }
+
+//! Returns the ratio for `convert_time()` from times within a part of a conic, to times of that part as its own conic.
+static BL_INLINE double time_ratio_of(ConicRef conic, const TimeRange& range) noexcept {
+  return Math::sqrt(conic_weight_at(conic.w, range.t1) / conic_weight_at(conic.w, range.t0));
+}
+
+//! The inverse of the ratio converts a time back. Keeps 0 and 1 exactly.
+static BL_INLINE double convert_time(double t, double ratio) noexcept {
+  // Without the check, times of other curves would be rounded.
+  return ratio == 1.0 ? t : t * ratio / (t * ratio + (1.0 - t));
+}
+
+//! Returns the time of a curve, given the time `t` of its part as its own curve. Only conics are not linear.
+static BL_INLINE double time_in_curve(const Curve& curve, const TimeRange& range, double t) noexcept {
+  double ratio = curve.type == CurveType::kConic ? time_ratio_of(curve.conic(), range) : 1.0;
+  return lerp(range.t0, range.t1, convert_time(t, 1.0 / ratio));
+}
+
+template<typename CurveT>
+static BL_INLINE double closest_time_t(const CurveT& curve, const BLPoint& p, double t) noexcept {
   for (uint32_t i = 0; i < kMaxNewtonSteps; i++) {
-    BLPoint derivative = cubic_derivative(vtx, t);
+    BLPoint derivative = derivative_at(curve, t);
     double speed_sq = magnitude_squared(derivative);
     if (speed_sq == 0.0) {
       break;
     }
 
-    double next = bl_clamp(t + dot(p - cubic_evaluate_precise(cubic_ref(vtx), t), derivative) / speed_sq, 0.0, 1.0);
+    double next = bl_clamp(t + dot(p - evaluate(curve, t), derivative) / speed_sq, 0.0, 1.0);
     bool is_done = bl_abs(next - t) <= kMinTimeStep;
 
     t = next;
@@ -119,6 +151,66 @@ double closest_time(const BLPoint* vtx, const BLPoint& p, double t) noexcept {
   }
 
   return t;
+}
+
+double closest_time(const BLPoint* vtx, const BLPoint& p, double t) noexcept { return closest_time_t(cubic_ref(vtx), p, t); }
+double closest_time(ConicRef conic, const BLPoint& p, double t) noexcept { return closest_time_t(conic, p, t); }
+
+//! Sorts by the `uint64_t` that `key_of` returns for an item. Items with the same key stay in order.
+//!
+//! Much faster than comparing for many items, as the outcome of most comparisons is unpredictable. The old items and all
+//! counters remain in the arena.
+template<typename T, typename KeyOf>
+[[nodiscard]]
+static BLResult radix_sort(ArenaAllocator* allocator, ArenaVector<T>& items, const KeyOf& key_of) noexcept {
+  constexpr uint32_t kDigitBits = 11;
+  constexpr size_t kDigitCount = size_t(1) << kDigitBits;
+  // Enough for 64 bits.
+  constexpr uint32_t kPassCount = 6;
+
+  size_t size = items.size();
+  if (size == 0) {
+    return BL_SUCCESS;
+  }
+
+  auto digit_of = [](uint64_t key, uint32_t pass) noexcept { return size_t(key >> (pass * kDigitBits)) & (kDigitCount - 1u); };
+
+  // How often every digit occurs, for all passes at once.
+  ArenaVector<size_t> counts;
+  BL_PROPAGATE(counts.resize(allocator, kPassCount * kDigitCount, 0u));
+  for (const T& item : items) {
+    uint64_t key = key_of(item);
+    for (uint32_t pass = 0; pass < kPassCount; pass++) {
+      counts[pass * kDigitCount + digit_of(key, pass)]++;
+    }
+  }
+
+  ArenaVector<T> sorted;
+  BL_PROPAGATE(sorted.resize(allocator, size, T{}));
+
+  // Sort by one digit at a time, starting with the lowest.
+  for (uint32_t pass = 0; pass < kPassCount; pass++) {
+    size_t* offsets = counts.data() + pass * kDigitCount;
+    if (offsets[digit_of(key_of(items[0]), pass)] == size) {
+      // All have the same digit, like 0 if keys are small.
+      continue;
+    }
+
+    size_t offset = 0;
+    for (size_t i = 0; i < kDigitCount; i++) {
+      size_t count = offsets[i];
+      offsets[i] = offset;
+      offset += count;
+    }
+
+    for (const T& item : items) {
+      sorted[offsets[digit_of(key_of(item), pass)]++] = item;
+    }
+
+    items.swap(sorted);
+  }
+
+  return BL_SUCCESS;
 }
 
 // bl::Geometry::SnapRound - VertexIndex
@@ -143,7 +235,7 @@ static BL_INLINE Span<const BLPoint> find_between(const ArenaVector<BLPoint>& so
   return Span<const BLPoint>(sorted.data() + first, count);
 }
 
-//! Returns a box that a cubic never leaves.
+//! Returns a box around the control points, which the curve never leaves.
 static BL_INLINE BLBox control_box(CubicRef cubic, double margin) noexcept {
   BLBox box = box_from_corners(cubic.vtx[0], cubic.vtx[3]);
   bound(box, cubic.vtx[1]);
@@ -151,9 +243,15 @@ static BL_INLINE BLBox control_box(CubicRef cubic, double margin) noexcept {
   return expand_box(box, margin);
 }
 
+static BL_INLINE BLBox control_box(ConicRef conic, double margin) noexcept {
+  BLBox box = box_from_corners(conic.vtx[0], conic.vtx[2]);
+  bound(box, conic.vtx[1]);
+  return expand_box(box, margin);
+}
+
 //! Calls `visit` with a time in every part of a cubic that may be close to `p`.
 template<typename Visitor>
-static BLResult visit_parts_near(CubicRef part, double t0, double t1, const BLPoint& p, double max_distance, const Visitor& visit, uint32_t depth = 0) noexcept {
+static BLResult visit_parts_near(CubicRef part, const BLPoint& p, double max_distance, const Visitor& visit, double t0 = 0.0, double t1 = 1.0, uint32_t depth = 0) noexcept {
   if (!box_contains(control_box(part, max_distance), p)) {
     return BL_SUCCESS;
   }
@@ -167,8 +265,29 @@ static BLResult visit_parts_near(CubicRef part, double t0, double t1, const BLPo
   Cubic<BLPoint> b;
   cubic_split(part, cubic_out(a), cubic_out(b));
 
-  BL_PROPAGATE(visit_parts_near(cubic_ref(a), t0, middle, p, max_distance, visit, depth + 1));
-  return visit_parts_near(cubic_ref(b), middle, t1, p, max_distance, visit, depth + 1);
+  BL_PROPAGATE(visit_parts_near(cubic_ref(a), p, max_distance, visit, t0, middle, depth + 1));
+  return visit_parts_near(cubic_ref(b), p, max_distance, visit, middle, t1, depth + 1);
+}
+
+//! The same for a conic, which only needs a single time.
+template<typename Visitor>
+static BL_INLINE BLResult visit_parts_near(ConicRef conic, const BLPoint& p, double, const Visitor& visit) noexcept {
+  BLPoint chord = conic[2] - conic[0];
+  double a = dot(p - conic[0], chord);
+  double c = dot(conic[2] - p, chord);
+
+  if (a > 0.0 && c > 0.0) {
+    // A line that crosses the chord at a right angle also crosses the conic once, where `c * u^2 + 2 * b * u = a` for
+    // `u = t / (1 - t)`.
+    double b = conic.w * dot(conic[1] - p, chord);
+    return visit(a / (a + b + Math::sqrt(b * b + a * c)));
+  }
+
+  // The areas of the triangles between `p`, the control point, and each end have a ratio of `t^2 : (1 - t)^2`. Not precise
+  // enough for a conic that is almost straight, but those don't get here.
+  double s0 = Math::sqrt(bl_abs(cross(conic[0] - p, conic[1] - p)));
+  double s1 = Math::sqrt(bl_abs(cross(conic[1] - p, conic[2] - p)));
+  return visit(s0 / (s0 + s1));
 }
 
 BLResult VertexIndex::init(ArenaAllocator* allocator, Span<const Curve> a, Span<const Curve> b) noexcept {
@@ -208,25 +327,31 @@ BLResult VertexIndex::find_candidates(ArenaAllocator* allocator, Span<const BLPo
   return BL_SUCCESS;
 }
 
-BLResult VertexIndex::find_on(
+template<typename CurveT>
+static BLResult find_vertices_on(
+  VertexIndex& index,
   ArenaAllocator* allocator,
-  ArenaVector<Split>& dst,
-  CubicRef cubic,
+  ArenaVector<VertexIndex::Split>& dst,
+  const CurveT& curve,
   double max_distance,
   double max_end_distance,
   bool& is_start_shared,
   bool& is_end_shared) noexcept {
 
   BL_ASSERT(max_end_distance >= max_distance);
+  using Split = VertexIndex::Split;
   dst.clear();
+
+  const BLPoint& first = curve.vtx[0];
+  const BLPoint& last = last_vertex(curve);
 
   // Vertices at both ends, including those of the curve itself.
   size_t start_count = 0;
   size_t end_count = 0;
 
-  BLBox box = control_box(cubic, max_end_distance);
+  BLBox box = control_box(curve, max_end_distance);
   Span<const BLPoint> candidates;
-  BL_PROPAGATE(find_candidates(allocator, candidates, box));
+  BL_PROPAGATE(index.find_candidates(allocator, candidates, box));
 
   for (size_t i = 0; i < candidates.size(); i++) {
     BLPoint vertex = candidates[i];
@@ -234,18 +359,18 @@ BLResult VertexIndex::find_on(
       continue;
     }
 
-    start_count += size_t(is_within_distance(vertex, cubic.vtx[0], max_end_distance));
-    end_count += size_t(is_within_distance(vertex, cubic.vtx[3], max_end_distance));
+    start_count += size_t(is_within_distance(vertex, first, max_end_distance));
+    end_count += size_t(is_within_distance(vertex, last, max_end_distance));
 
-    if (is_within_distance(vertex, cubic.vtx[0], max_distance) ||
-        is_within_distance(vertex, cubic.vtx[3], max_distance)) {
+    if (is_within_distance(vertex, first, max_distance) ||
+        is_within_distance(vertex, last, max_distance)) {
       continue;
     }
 
     // More than once if the curve crosses itself there.
-    BL_PROPAGATE(visit_parts_near(cubic, 0.0, 1.0, vertex, max_distance, [&](double guess) noexcept -> BLResult {
-      double t = closest_time(cubic.vtx, vertex, guess);
-      if (!is_inner_time(t) || !is_within_distance(vertex, cubic_evaluate_precise(cubic, t), max_distance)) {
+    BL_PROPAGATE(visit_parts_near(curve, vertex, max_distance, [&](double guess) noexcept -> BLResult {
+      double t = closest_time_t(curve, vertex, guess);
+      if (!is_inner_time(t) || !is_within_distance(vertex, evaluate(curve, t), max_distance)) {
         return BL_SUCCESS;
       }
       return dst.append(allocator, Split{t, vertex});
@@ -262,10 +387,10 @@ BLResult VertexIndex::find_on(
   for (size_t i = 0; i < dst.size(); i++) {
     Split split = dst[i];
     if (count != 0) {
-      const Split& last = dst[count - 1];
-      if (split.t - last.t <= kMinTimeStep ||
-          (is_within_distance(last.vertex, split.vertex, max_distance) &&
-           is_within_distance(last.vertex, cubic_evaluate_precise(cubic, (last.t + split.t) * 0.5), max_distance))) {
+      const Split& previous = dst[count - 1];
+      if (split.t - previous.t <= kMinTimeStep ||
+          (is_within_distance(previous.vertex, split.vertex, max_distance) &&
+           is_within_distance(previous.vertex, evaluate(curve, (previous.t + split.t) * 0.5), max_distance))) {
         continue;
       }
     }
@@ -276,6 +401,30 @@ BLResult VertexIndex::find_on(
   is_start_shared = start_count > 1u;
   is_end_shared = end_count > 1u;
   return BL_SUCCESS;
+}
+
+BLResult VertexIndex::find_on(
+  ArenaAllocator* allocator,
+  ArenaVector<Split>& dst,
+  CubicRef cubic,
+  double max_distance,
+  double max_end_distance,
+  bool& is_start_shared,
+  bool& is_end_shared) noexcept {
+
+  return find_vertices_on(*this, allocator, dst, cubic, max_distance, max_end_distance, is_start_shared, is_end_shared);
+}
+
+BLResult VertexIndex::find_on(
+  ArenaAllocator* allocator,
+  ArenaVector<Split>& dst,
+  ConicRef conic,
+  double max_distance,
+  double max_end_distance,
+  bool& is_start_shared,
+  bool& is_end_shared) noexcept {
+
+  return find_vertices_on(*this, allocator, dst, conic, max_distance, max_end_distance, is_start_shared, is_end_shared);
 }
 
 // bl::Geometry::SnapRound - CurveSplits
@@ -299,17 +448,26 @@ BLResult CurveSplits::init(ArenaAllocator* allocator, Span<const Curve> a, Span<
       Entry entry{_splits.size(), 0, false, false};
 
       if (curves[i].type != CurveType::kLine) {
-        BLPoint cubic[4];
-        curve_to_cubic(curves[i], cubic);
+        auto find_on = [&](const auto& curve) noexcept -> BLResult {
+          return vertices.find_on(
+            allocator,
+            found,
+            curve,
+            kMaxVertexDistance / precision,
+            kMaxTwinDistance / precision,
+            entry.is_start_shared,
+            entry.is_end_shared);
+        };
 
-        BL_PROPAGATE(vertices.find_on(
-          allocator,
-          found,
-          cubic_ref(cubic),
-          kMaxVertexDistance / precision,
-          kMaxTwinDistance / precision,
-          entry.is_start_shared,
-          entry.is_end_shared));
+        if (curves[i].type == CurveType::kConic) {
+          BL_PROPAGATE(find_on(curves[i].conic()));
+        }
+        else {
+          BLPoint cubic[4];
+          curve_to_cubic(curves[i], cubic);
+          BL_PROPAGATE(find_on(cubic_ref(cubic)));
+        }
+
         BL_PROPAGATE(_splits.append_data(allocator, found.data(), found.size()));
         entry.size = found.size();
       }
@@ -416,7 +574,10 @@ CurveRef CurvePart::ref_to_twin(const CurvePart& first, const CurveRef& other) c
   // Equal times have to stay equal, so that what is connected stays that way.
   auto time_at = [&](double t) noexcept -> double {
     double part = (t - from.t0) / (from.t1 - from.t0);
-    return lerp(to.t0, to.t1, ref.reversed ? 1.0 - part : part);
+    part = convert_time(part, first.time_ratio);
+    part = ref.reversed ? 1.0 - part : part;
+    part = convert_time(part, 1.0 / time_ratio);
+    return lerp(to.t0, to.t1, part);
   };
 
   TimeRange range{time_at(other.range.t0), time_at(other.range.t1)};
@@ -438,6 +599,7 @@ public:
     uint32_t part_index;
     //! Index of the next one in the same bucket, or `kInvalidIndex`.
     uint32_t next;
+    bool is_conic;
     //! Vertices as a cubic, in pixels.
     BLPoint vtx[4];
   };
@@ -479,14 +641,27 @@ public:
   //!
   //! Twins are added too, as their curve has to be known later, and as they mark the gap that they leave between the
   //! segments of their own curve.
-  bool add_part(CubicRef part, const CurveRef& ref) noexcept {
+  BL_INLINE bool add_part(CubicRef part, const CurveRef& ref) noexcept { return add_part_as_cubic(part, ref, false, 1.0); }
+
+  BL_INLINE bool add_part(ConicRef part, const CurveRef& ref) noexcept {
+    BLPoint cubic[4] = { part.vtx[0], BLPoint(), BLPoint(), part.vtx[2] };
+    conic_to_cubic(part.vtx[0], part.vtx[1], part.vtx[2], part.w, cubic[1], cubic[2]);
+    return add_part_as_cubic(cubic_ref(cubic), ref, true, time_ratio_of(_store.curve_of(ref).conic(), ref.range));
+  }
+
+  //! Ends the last part that was added, after its segments.
+  BL_INLINE void end_part() noexcept { _store._curve_parts.last().end_segment = uint32_t(_store._segments.size()); }
+
+private:
+  bool add_part_as_cubic(CubicRef part, const CurveRef& ref, bool is_conic, double time_ratio) noexcept {
     ArenaVector<CurvePart>& parts = _store._curve_parts;
     uint32_t index = uint32_t(parts.size());
     uint32_t segment_index = uint32_t(_store._segments.size());
-    parts.append_unsafe(CurvePart{ref, segment_index, segment_index, index});
+    parts.append_unsafe(CurvePart{ref, segment_index, segment_index, index, time_ratio});
 
     FirstPart added;
     added.part_index = index;
+    added.is_conic = is_conic;
     BLPoint reversed[4];
     for (size_t i = 0; i < 4; i++) {
       added.vtx[i] = _store._to_pixels(part.vtx[i]);
@@ -497,6 +672,10 @@ public:
     uint32_t& bucket = _buckets[bucket_of(added.vtx)];
     for (uint32_t i = bucket; i != kInvalidIndex; i = _first_parts[i].next) {
       const FirstPart& first = _first_parts[i];
+      if (first.is_conic != is_conic) {
+        continue;
+      }
+
       bool is_same = are_twins(first.vtx, added.vtx);
 
       if (is_same || are_twins(first.vtx, reversed)) {
@@ -512,10 +691,6 @@ public:
     return true;
   }
 
-  //! Ends the last part that was added, after its segments.
-  BL_INLINE void end_part() noexcept { _store._curve_parts.last().end_segment = uint32_t(_store._segments.size()); }
-
-private:
   //! The same for all points that are equal, also for 0.0 and -0.0.
   static BL_INLINE uint64_t hash_of(const BLPoint& p) noexcept {
     uint64_t hash = std::bit_cast<uint64_t>(p.x + 0.0) * 0x9E3779B97F4A7C15u;
@@ -595,7 +770,30 @@ static BL_INLINE void split_monotonic_cubic(const MonotonicCubic& cubic, Monoton
   b.depth = cubic.depth - 1u;
 }
 
-//! Splits quads and cubics into monotonic ones and adds them to `EdgeStore`.
+//! Returns whether all parts of a conic that are found by halving it are monotonic in x and y, which means that the control
+//! point is between the ends. The quads that replace them have the same vertices.
+static BL_INLINE bool is_monotonic_when_halved(ConicRef conic) noexcept {
+  auto is_between = [](double a, double b, double c) noexcept { return (a <= b && b <= c) || (a >= b && b >= c); };
+  return is_between(conic[0].x, conic[1].x, conic[2].x) &&
+         is_between(conic[0].y, conic[1].y, conic[2].y);
+}
+
+//! Returns whether a conic is about `tolerance` away from the quad with the same vertices, or less.
+static BL_INLINE bool is_conic_close_to_quad(ConicRef conic, double tolerance) noexcept {
+  // The distance in the middle, times two as it's not always the largest one.
+  double k = 0.5 * (conic.w - 1.0) / (conic.w + 1.0);
+  BLPoint bend = (conic[0] - conic[1]) + (conic[2] - conic[1]);
+  return magnitude_squared(bend * k) <= Math::square(tolerance);
+}
+
+//! Halves a conic that has a depth of at least 1.
+static BL_INLINE void split_monotonic_conic(const MonotonicConic& conic, MonotonicConic& a, MonotonicConic& b) noexcept {
+  conic_split(conic_ref(conic.curve), conic_out(a.curve), conic_out(b.curve));
+  a.depth = conic.depth - 1u;
+  b.depth = conic.depth - 1u;
+}
+
+//! Splits quads, cubics, and conics into monotonic ones and adds them to `EdgeStore`.
 class CurveSplitter {
 public:
   BL_NONCOPYABLE(CurveSplitter)
@@ -670,7 +868,7 @@ public:
       quad_split_between(quad, quad_out(part), splits[i], splits[i + 1]);
       part = Quad<BLPoint>(from, part[1], part[2]);
 
-      double to_t = lerp(t0, t1, splits[i + 1]);
+      double to_t = time_in_curve(curve(), TimeRange{t0, t1}, splits[i + 1]);
       BL_PROPAGATE(add_monotonic_quad(quad_ref(part), from_t, to_t));
 
       from = part[2];
@@ -751,7 +949,37 @@ public:
     return add_quad(quad_ref(quad1), t_mid, t1);
   }
 
-  //! Adds the parts of a quad or cubic between `splits`. They start and end at the vertices, so that both round to the same
+  //! Adds a conic as parts that are monotonic in x and y - conics that stay so when they are halved, and otherwise quads,
+  //! once they are close enough.
+  //!
+  //! All parts are found by halving. So the quads are the same, however much of a conic is left to be split later.
+  [[nodiscard]]
+  BLResult add_conic(const MonotonicConic& conic, double t0, double t1) noexcept {
+    ConicRef part = conic_ref(conic.curve);
+
+    if (is_monotonic_when_halved(part)) {
+      if (part[0] == part[2]) {
+        return BL_SUCCESS;
+      }
+
+      CurveRef ref = CurveRef::make(_path_index, _curve_index, TimeRange{t0, t1});
+      return _store._add_conic(conic, _store._to_pixels(part[0]), _store._to_pixels(part[2]), ref);
+    }
+
+    if (conic.depth == 0 || is_conic_close_to_quad(part, _store._options.simplify_tolerance)) {
+      return add_quad(quad_ref(part.vtx), t0, t1);
+    }
+
+    MonotonicConic a;
+    MonotonicConic b;
+    split_monotonic_conic(conic, a, b);
+
+    double t_mid = time_in_curve(curve(), TimeRange{t0, t1}, 0.5);
+    BL_PROPAGATE(add_conic(a, t0, t_mid));
+    return add_conic(b, t_mid, t1);
+  }
+
+  //! Adds the parts of a quad, cubic, or conic between `splits`. They start and end at the vertices, so that both round to the same
   //! pixel.
   //!
   //! `twins` is null if the curve can't have any, otherwise parts that have an earlier twin are left out.
@@ -776,12 +1004,26 @@ public:
         bool is_needed = true;
         if (twins) {
           BLPoint cubic[4];
-          curve_to_cubic(Curve{CurveType::kQuad, curve.figure_index, {part[0], part[1], part[2]}}, cubic);
+          cubic[0] = part[0];
+          cubic[3] = part[2];
+          quad_to_cubic(part[0], part[1], part[2], cubic[1], cubic[2]);
           is_needed = twins->add_part(cubic_ref(cubic), ref);
         }
 
         if (is_needed) {
           BL_PROPAGATE(add_large_quad(quad_ref(part), t0, t1));
+        }
+      }
+      else if (curve.type == CurveType::kConic) {
+        Conic<BLPoint> part(curve.vtx, curve.w);
+        if (!splits.is_empty()) {
+          conic_split_between(curve.conic(), conic_out(part), t0, t1);
+          part.vtx[0] = from;
+          part.vtx[2] = to;
+        }
+
+        if (!twins || twins->add_part(conic_ref(part), ref)) {
+          BL_PROPAGATE(add_conic(MonotonicConic{part, kMaxConicDepth}, t0, t1));
         }
       }
       else {
@@ -809,6 +1051,8 @@ public:
   }
 
 private:
+  BL_INLINE const Curve& curve() const noexcept { return _store.curves_of(_path_index)[_curve_index]; }
+
   static BL_INLINE double quad_bounding_box_diagonal_squared(QuadRef quad) noexcept {
     BLBox box = quad_bounding_box(quad);
     return length_squared(BLPoint(box.x0, box.y0), BLPoint(box.x1, box.y1));
@@ -876,11 +1120,11 @@ BLResult EdgeStore::_add_curves(uint32_t path_index, const CurveSplits& splits, 
   return BL_SUCCESS;
 }
 
-BLResult EdgeStore::_add_segment(CurveType type, const BLPoint& p0, const BLPoint& control, const BLPoint& p1, const CurveRef& ref, uint32_t cubic_index) noexcept {
+BLResult EdgeStore::_add_segment(CurveType type, const BLPoint& p0, const BLPoint& control, const BLPoint& p1, const CurveRef& ref, uint32_t stored_index) noexcept {
   if (BL_UNLIKELY(_segments.size() >= kInvalidIndex - 1u)) {
     return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
   }
-  return _segments.append(_allocator, Segment{type, cubic_index, {p0, control, p1}, ref});
+  return _segments.append(_allocator, Segment{type, stored_index, {p0, control, p1}, ref});
 }
 
 BLResult EdgeStore::_add_cubic(const MonotonicCubic& cubic, const BLPoint& p0, const BLPoint& p1, const CurveRef& ref) noexcept {
@@ -888,6 +1132,16 @@ BLResult EdgeStore::_add_cubic(const MonotonicCubic& cubic, const BLPoint& p0, c
   uint32_t cubic_index = uint32_t(_cubics.size());
   BL_PROPAGATE(_cubics.append(_allocator, cubic));
   return _add_segment(CurveType::kCubic, p0, p1, p1, ref, cubic_index);
+}
+
+BLResult EdgeStore::_add_conic(const MonotonicConic& conic, const BLPoint& p0, const BLPoint& p1, const CurveRef& ref) noexcept {
+  if (conic.depth == 0 || is_conic_close_to_quad(conic_ref(conic.curve), _options.simplify_tolerance)) {
+    return _add_segment(CurveType::kQuad, p0, conic.curve[1] * _options.precision, p1, ref);
+  }
+
+  uint32_t conic_index = uint32_t(_conics.size());
+  BL_PROPAGATE(_conics.append(_allocator, conic));
+  return _add_segment(CurveType::kConic, p0, p1, p1, ref, conic_index);
 }
 
 //! Direction of a segment, per axis: -1, 0, or 1.
@@ -919,9 +1173,12 @@ BLResult EdgeStore::_create_chains() noexcept {
   // Halving a few curves should not have to move all of them.
   constexpr size_t kMinSpace = 64;
   BL_PROPAGATE(_pieces.reserve(_allocator, segment_count * 2u + kMinSpace));
-  if (!_cubics.is_empty()) {
+  if (!_cubics.is_empty() || !_conics.is_empty()) {
     BL_PROPAGATE(_segments.reserve(_allocator, segment_count * 2u + kMinSpace));
     BL_PROPAGATE(_cubics.reserve(_allocator, _cubics.size() * 2u + kMinSpace));
+  }
+  if (!_conics.is_empty()) {
+    BL_PROPAGATE(_conics.reserve(_allocator, _conics.size() * 2u + kMinSpace));
   }
 
   // The next curve part with twins, or the one that `first` is in. Those that are not the first one have no segments, but
@@ -983,11 +1240,11 @@ CurveRef EdgeStore::ref_of(const Piece& piece) const noexcept {
     TimeRange range = ref.range;
 
     if (piece.first_line > 0u) {
-      ref.range.t0 = lerp(range.t0, range.t1, double(piece.first_line) * step);
+      ref.range.t0 = time_in_curve(curve_of(ref), range, double(piece.first_line) * step);
     }
 
     if (piece.end_line < piece.line_count) {
-      ref.range.t1 = lerp(range.t0, range.t1, double(piece.end_line) * step);
+      ref.range.t1 = time_in_curve(curve_of(ref), range, double(piece.end_line) * step);
     }
   }
 
@@ -1024,9 +1281,12 @@ double EdgeStore::max_deviation(const Piece& piece) const noexcept {
       add(segment.vtx[1]);
     }
     else if (segment.type == CurveType::kCubic) {
-      const Cubic<BLPoint>& curve = _cubics[segment.cubic_index].curve;
+      const Cubic<BLPoint>& curve = _cubics[segment.stored_index].curve;
       add(curve[1] * _options.precision);
       add(curve[2] * _options.precision);
+    }
+    else if (segment.type == CurveType::kConic) {
+      add(_conics[segment.stored_index].curve[1] * _options.precision);
     }
   }
 
@@ -1047,16 +1307,40 @@ static uint32_t flatten_step_count(QuadRef quad, double tolerance) noexcept {
   return uint32_t(bl_clamp(Math::ceil(1.0 / max_step), 1.0, kMaxFlattenSteps));
 }
 
-BLResult EdgeStore::_halve_cubic(Piece& piece) noexcept {
-  // Copies, as adding the halves moves them.
-  const Segment segment = _segments[piece.first_segment];
-  const MonotonicCubic cubic = _cubics[segment.cubic_index];
+//! Splits a reference to a part of `curve` where both halves of that part meet.
+static BL_INLINE void halve_ref(const Curve& curve, const CurveRef& ref, CurveRef& a, CurveRef& b) noexcept {
+  double t_mid = time_in_curve(curve, ref.range, 0.5);
+  a = ref;
+  b = ref;
+  a.range.t1 = t_mid;
+  b.range.t0 = t_mid;
+}
 
-  CurveRef ref0 = segment.ref;
-  CurveRef ref1 = segment.ref;
-  double t_mid = (segment.ref.range.t0 + segment.ref.range.t1) * 0.5;
-  ref0.range.t1 = t_mid;
-  ref1.range.t0 = t_mid;
+BLResult EdgeStore::_halve_conic(Piece& piece, MonotonicConic conic) noexcept {
+  CurveRef ref0;
+  CurveRef ref1;
+  const CurveRef& ref = _segments[piece.first_segment].ref;
+  halve_ref(curve_of(ref), ref, ref0, ref1);
+
+  MonotonicConic a;
+  MonotonicConic b;
+  split_monotonic_conic(conic, a, b);
+
+  uint32_t first_segment = uint32_t(_segments.size());
+  BLPoint middle = _to_pixels(b.curve[0]);
+  BL_PROPAGATE(_add_conic(a, piece.p0, middle, ref0));
+  BL_PROPAGATE(_add_conic(b, middle, piece.p1, ref1));
+
+  piece.first_segment = first_segment;
+  piece.end_segment = first_segment + 2u;
+  return BL_SUCCESS;
+}
+
+BLResult EdgeStore::_halve_cubic(Piece& piece, MonotonicCubic cubic) noexcept {
+  CurveRef ref0;
+  CurveRef ref1;
+  const CurveRef& ref = _segments[piece.first_segment].ref;
+  halve_ref(curve_of(ref), ref, ref0, ref1);
 
   uint32_t first_segment = uint32_t(_segments.size());
   if (cubic.depth > 0) {
@@ -1092,8 +1376,14 @@ BLResult EdgeStore::_split_new_piece(uint32_t piece_index, bool& is_split) noexc
     return BL_SUCCESS;
   }
 
-  if (piece.end_segment - piece.first_segment == 1u && _segments[piece.first_segment].type == CurveType::kCubic) {
-    BL_PROPAGATE(_halve_cubic(piece));
+  if (piece.end_segment - piece.first_segment == 1u) {
+    const Segment& segment = _segments[piece.first_segment];
+    if (segment.type == CurveType::kCubic) {
+      BL_PROPAGATE(_halve_cubic(piece, _cubics[segment.stored_index]));
+    }
+    else if (segment.type == CurveType::kConic) {
+      BL_PROPAGATE(_halve_conic(piece, _conics[segment.stored_index]));
+    }
   }
 
   Piece first = piece;
@@ -1424,11 +1714,26 @@ private:
     size_t chain_count = _store.chain_count();
     BL_PROPAGATE(queue.reserve(_allocator, chain_count * 2u));
 
+    // First all left end points and then all others, both sorted by chain. Radix sort relies on this, as it keeps the order
+    // of those with the same x.
+    for (size_t i = 0; i < chain_count; i++) {
+      const Piece& chain = piece(uint32_t(i));
+      queue.append_unsafe(EndPoint{bl_min(chain.p0.x, chain.p1.x), uint32_t(i), true});
+    }
+
     // Chains stay active for a bit longer, to also find those that are only close.
     for (size_t i = 0; i < chain_count; i++) {
-      BLBox box = piece_bounding_box(piece(uint32_t(i)));
-      queue.append_unsafe(EndPoint{box.x0, uint32_t(i), true});
-      queue.append_unsafe(EndPoint{box.x1 + kMinGapBetweenPaths, uint32_t(i), false});
+      const Piece& chain = piece(uint32_t(i));
+      queue.append_unsafe(EndPoint{bl_max(chain.p0.x, chain.p1.x) + kMinGapBetweenPaths, uint32_t(i), false});
+    }
+
+    if (queue.size() >= kMinRadixSortSize) {
+      return radix_sort(_allocator, queue, [](const EndPoint& end_point) noexcept -> uint64_t {
+        // Integers with the same order as the doubles, adding zero changes -0 to 0.
+        constexpr uint64_t kSign = uint64_t(1) << 63;
+        uint64_t bits = std::bit_cast<uint64_t>(end_point.x + 0.0);
+        return (bits & kSign) != 0u ? ~bits : bits | kSign;
+      });
     }
 
     quick_sort(queue.data(), queue.size(), [](const EndPoint& a, const EndPoint& b) noexcept -> int {
@@ -1649,19 +1954,38 @@ private:
     }
     _neighbors.truncate(count);
 
-    quick_sort(_neighbors.data(), _neighbors.size(), [](const Neighbor& a, const Neighbor& b) noexcept -> int {
-      if (a.chain_index != b.chain_index) {
-        return a.chain_index < b.chain_index ? -1 : 1;
-      }
-      return int(a.other_index > b.other_index) - int(a.other_index < b.other_index);
-    });
+    if (count == 0) {
+      return BL_SUCCESS;
+    }
 
-    for (size_t first = 0, end = 0; first < count; first = end) {
-      uint32_t chain_index = _neighbors[first].chain_index;
-      while (end < count && _neighbors[end].chain_index == chain_index) {
-        end++;
+    // Counting sort by chain, all starts are one chain ahead until all neighbors are placed.
+    size_t chain_count = _store.chain_count();
+    ArenaVector<size_t> starts;
+    ArenaVector<Neighbor> sorted;
+    BL_PROPAGATE(starts.resize(_allocator, chain_count + 2u, 0u));
+    BL_PROPAGATE(sorted.resize(_allocator, count, Neighbor{}));
+
+    for (const Neighbor& neighbor : _neighbors) {
+      starts[size_t(neighbor.chain_index) + 2u]++;
+    }
+    for (size_t i = 1; i < starts.size(); i++) {
+      starts[i] += starts[i - 1];
+    }
+    for (const Neighbor& neighbor : _neighbors) {
+      sorted[starts[size_t(neighbor.chain_index) + 1u]++] = neighbor;
+    }
+
+    for (size_t i = 0; i < chain_count; i++) {
+      Neighbor* neighbors = sorted.data() + starts[i];
+      size_t size = starts[i + 1] - starts[i];
+      if (size == 0) {
+        continue;
       }
-      BL_PROPAGATE(join_parts_of(chain_index, Span<const Neighbor>(_neighbors.data() + first, end - first)));
+
+      quick_sort(neighbors, size, [](const Neighbor& a, const Neighbor& b) noexcept -> int {
+        return int(a.other_index > b.other_index) - int(a.other_index < b.other_index);
+      });
+      BL_PROPAGATE(join_parts_of(uint32_t(i), Span<const Neighbor>(neighbors, size)));
     }
 
     return BL_SUCCESS;
@@ -2224,9 +2548,6 @@ static BLResult create_sorted_events(ArenaAllocator* allocator, ArenaVector<Swee
     size_t event_index;
   };
 
-  constexpr uint32_t kDigitBits = 11;
-  constexpr size_t kDigitCount = size_t(1) << kDigitBits;
-
   if (edges.is_empty()) {
     return BL_SUCCESS;
   }
@@ -2271,12 +2592,9 @@ static BLResult create_sorted_events(ArenaAllocator* allocator, ArenaVector<Swee
   }
 
   uint32_t y_bits = std::bit_width(uint64_t(box.y1 - box.y0));
-  uint32_t bits = y_bits + std::bit_width(uint64_t(box.x1 - box.x0));
 
   ArenaVector<Key> keys;
-  ArenaVector<Key> sorted;
   BL_PROPAGATE(keys.reserve(allocator, event_count));
-  BL_PROPAGATE(sorted.resize(allocator, event_count, Key{}));
 
   for (size_t i = 0; i < event_count; i++) {
     const RoundedEdge& edge = edge_data[i / 2u];
@@ -2284,28 +2602,7 @@ static BLResult create_sorted_events(ArenaAllocator* allocator, ArenaVector<Swee
     keys.append_unsafe(Key{(uint64_t(p.x - box.x0) << y_bits) | uint64_t(p.y - box.y0), i});
   }
 
-  // Sort by one digit at a time, starting with the lowest.
-  for (uint32_t shift = 0; shift < bits; shift += kDigitBits) {
-    auto digit_of = [&](const Key& key) noexcept { return size_t(key.point >> shift) & (kDigitCount - 1u); };
-
-    size_t offsets[kDigitCount] = { 0 };
-    for (const Key& key : keys) {
-      offsets[digit_of(key)]++;
-    }
-
-    size_t offset = 0;
-    for (size_t& value : offsets) {
-      size_t count = value;
-      value = offset;
-      offset += count;
-    }
-
-    for (const Key& key : keys) {
-      sorted[offsets[digit_of(key)]++] = key;
-    }
-
-    keys.swap(sorted);
-  }
+  BL_PROPAGATE(radix_sort(allocator, keys, [](const Key& key) noexcept -> uint64_t { return key.point; }));
 
   for (size_t start = 0; start < event_count;) {
     size_t end = start;

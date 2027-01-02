@@ -27,7 +27,7 @@ using Geometry::SnapRound::CurveType;
 static constexpr double kFoldTolerance = 0.001;
 
 static BLResult read_path(ArenaAllocator& allocator, ArenaVector<Curve>& dst, const BLPath& path) noexcept {
-  return read_curves(&allocator, dst, path.view(), 0.005, kFoldTolerance, 1e12);
+  return read_curves(&allocator, dst, path.view(), kFoldTolerance, 1e12);
 }
 
 static uint32_t count_curves(const ArenaVector<Curve>& curves, CurveType type) noexcept {
@@ -79,6 +79,24 @@ TEST_CASE(path_boolean_read_folded_curves) {
     EXPECT_EQ(curves[0].last(), BLPoint(80, 70));
   }
 
+  {
+    ArenaAllocator allocator(1024);
+    ArenaVector<Curve> curves;
+    BLPath path;
+    path.move_to(60, 80);
+    path.conic_to(20, 100, 100, 60, 0.5);
+    path.line_to(100, 100);
+    path.close();
+
+    EXPECT_OK(read_path(allocator, curves, path));
+    EXPECT_EQ(curves.size(), 4u);
+    EXPECT_EQ(count_curves(curves, CurveType::kLine), 4u);
+    EXPECT_EQ(curves[3].first(), BLPoint(60, 80));
+    EXPECT_EQ(curves[3].last(), curves[0].first());
+    EXPECT_EQ(curves[0].last(), BLPoint(100, 60));
+    EXPECT_LT(curves[3].last().x, 60.0);
+  }
+
   TEST_LOG("Other curves are kept");
   {
     ArenaAllocator allocator(1024);
@@ -89,84 +107,68 @@ TEST_CASE(path_boolean_read_folded_curves) {
     path.quad_to(60, 10, 10, 11);         // Turns back, but not on a line.
     path.cubic_to(20, 11, 30, 11, 40, 11);
     path.cubic_to(90, 0, -20, 0, 0, 0);
+    path.conic_to(10, 5, 20, 10, 0.5);    // Straight as well.
+    path.conic_to(60, 10, 0, 0, 2.0);
 
     EXPECT_OK(read_path(allocator, curves, path));
-    EXPECT_EQ(curves.size(), 4u);
+    EXPECT_EQ(curves.size(), 6u);
+    EXPECT_EQ(count_curves(curves, CurveType::kConic), 2u);
     EXPECT_EQ(count_curves(curves, CurveType::kQuad), 2u);
     EXPECT_EQ(count_curves(curves, CurveType::kCubic), 2u);
   }
 }
 
 TEST_CASE(path_boolean_read_conics) {
-  struct Shape {
-    BLPoint p1;
-    BLPoint p2;
-  };
+  TEST_LOG("All weights are exact, also for large curves");
+  const double sizes[] = { 1.0, 1e4, 1e8, 1e11 };
+  const double weights[] = { 1e-300, 1e-17, 1e-9, 0.01, 0.125, 1.0 - 1e-9, 1.0, 1.0 + 1e-9, 8.0, 30.0, 1e9, 1e17, 1e155, 1.7e308 };
 
-  static constexpr double kTolerance = 0.005;
-
-  const Shape shapes[] = {
-    { BLPoint(50, 100), BLPoint(100, 0) },
-    { BLPoint(130, 40), BLPoint(100, 0) },
-    { BLPoint(5e7, 1e8), BLPoint(1e8, 0) }
-  };
-  const double weights[] = { 1e-30, 1e-3, 0.5, 1.0, 2.0, 5.0, 100.0, 1e3, 1e4, 1e6, 1e10, 1e30, 1e155, 1e300, 1.7e308 };
-
-  for (const Shape& shape : shapes) {
+  for (double size : sizes) {
     for (double w : weights) {
       BLPath path;
-      EXPECT_OK(path.move_to(0, 0));
-      EXPECT_OK(path.conic_to(shape.p1, shape.p2, w));
+      EXPECT_OK(path.move_to(-size, 0));
+      EXPECT_OK(path.conic_to(0, size, size, 0, w));
 
       ArenaAllocator allocator(4096);
       ArenaVector<Curve> curves;
       EXPECT_EQ(read_path(allocator, curves, path), BL_SUCCESS);
 
-      // With `p = u * p0 + v * p1 + s * p2` and `u + v + s = 1`, a point is on the conic if `v^2 = 4 * w^2 * u * s`. The
-      // distance to it is about the error of this divided by its gradient. Both sides are scaled so that they don't
-      // overflow.
-      double area = Geometry::cross(shape.p1, shape.p2);
-      BLPoint dv(shape.p2.y / area, -shape.p2.x / area);
-      BLPoint ds(-shape.p1.y / area, shape.p1.x / area);
-      BLPoint du = -(dv + ds);
-      double v_scale = w > 1.0 ? 1.0 / w / w : 1.0;
-      double us_scale = w > 1.0 ? 4.0 : 4.0 * w * w;
+      // The part `b` of the control point in a point on the conic is its height. With `a` and `c` for the ends it's
+      // `b^2 = 4 * w^2 * a * c`, `a + b + c = 1`, and `x = c - a`. This is the solution for `b`.
+      auto height_at = [&](double x) noexcept -> double {
+        double v = bl_max((1.0 - x) * (1.0 + x), 0.0);
+        double k = Math::sqrt(v) / w;
+        return v / (1.0 + Math::sqrt(x * x + k * k));
+      };
 
-      BLPoint middle = shape.p2 * (0.5 / (1.0 + w)) + shape.p1 * (w / (1.0 + w));
-      double max_distance = 0.0;
-      double top = 0.0;
+      double max_error = 0.0;
+      BLPoint last(-size, 0);
+
       for (const Curve& curve : curves) {
-        // Heavy conics have parts that are lines, but the one that closes the figure is not a part.
-        if (curve.last() == BLPoint(0, 0)) {
+        if (curve.type != CurveType::kConic) {
           continue;
         }
 
+        EXPECT_EQ(curve.first(), last);
+        last = curve.last();
+
+        EXPECT_GE(curve.w, 0.125);
+        EXPECT_LE(curve.w, 8.0);
+
         for (uint32_t i = 0; i <= 32; i++) {
-          double t = i / 32.0;
-          BLPoint p = curve.type == CurveType::kQuad ? Geometry::quad_evaluate_precise(Geometry::quad_ref(curve.vtx), t)
-                                                     : curve.vtx[0] + (curve.vtx[1] - curve.vtx[0]) * t;
-          double v = Geometry::dot(p, dv);
-          double s = Geometry::dot(p, ds);
-          double u = 1.0 - v - s;
-
-          double error = bl_abs(v_scale * v * v - us_scale * u * s);
-          double gradient = Geometry::magnitude(2.0 * v_scale * v * dv - us_scale * (s * du + u * ds));
-
-          // The gradient is too small to be useful at the bend of a heavy conic, but its middle is also there.
-          double distance = Geometry::length(p, middle);
-          if (gradient != 0.0) {
-            distance = bl_min(distance, error / gradient);
-          }
-          max_distance = bl_max(max_distance, distance);
-          top = bl_max(top, p.y);
+          BLPoint p = Geometry::eval_conic_precise(curve.vtx, curve.w, BLPoint(i / 32.0, i / 32.0));
+          max_error = bl_max(max_error, bl_abs(p.y / size - height_at(p.x / size)));
         }
       }
-      EXPECT_LE(max_distance, 2.0 * kTolerance).message("Distance %g, weight %g", max_distance, w);
 
-      // It must not only follow a part of the conic.
-      double expected_top = shape.p1.y * (w / (1.0 + w));
-      if (shape.p1.x * 2.0 == shape.p2.x) {
-        EXPECT_LE(bl_abs(top - expected_top), 1e-3 * shape.p1.y).message("Top %g instead of %g, weight %g", top, expected_top, w);
+      // Most of it is from the limit for weights.
+      EXPECT_LT(max_error, 2e-14).message("size=%g weight=%g error=%g", size, w, max_error);
+      EXPECT_EQ(last, BLPoint(size, 0));
+
+      // Only the last one closes the figure.
+      EXPECT_EQ(count_curves(curves, CurveType::kLine), 1u);
+      if (w >= 0.125 && w <= 8.0) {
+        EXPECT_EQ(curves.size(), 2u);
       }
     }
   }
@@ -226,12 +228,17 @@ static void expect_region(const BLPath& result, const BLPath& a, const BLPath& b
   EXPECT_LT(skipped, 50u);
 }
 
-// Every byte of the control data is a command, unless there are conics - which have a weight as well.
 static uint32_t count_commands(const BLPath& path, BLPathCmd cmd) noexcept {
   uint32_t count = 0;
-  BLPathView view = path.view();
-  for (size_t i = 0; i < view.control_data_size; i++) {
-    count += view.control_data_rev[-ptrdiff_t(i) - 1] == cmd;
+  PathIterator it(path.view());
+  while (it.has_command()) {
+    count += it.command() == cmd;
+    if (it.command() == BL_PATH_CMD_CONIC) {
+      it.advance<BL_PATH_CMD_CONIC>();
+    }
+    else {
+      it.advance_non_conic(it.command());
+    }
   }
   return count;
 }
@@ -265,7 +272,7 @@ static BLPath path_from_data(const char* data) noexcept {
   return path;
 }
 
-// Returns the sum of the signed areas of all figures, which must be closed and must not have conics.
+// Returns the sum of the signed areas of all figures, which must be closed.
 static double signed_area(const BLPath& path) noexcept {
   double area = 0.0;
   BLPoint start {};
@@ -311,6 +318,23 @@ static double signed_area(const BLPath& path) noexcept {
         break;
       }
 
+      case BL_PATH_CMD_CONIC: {
+        // Simpson's rule, which is precise enough for the weights in results.
+        constexpr uint32_t kStepCount = 64;
+        Geometry::Conic<BLPoint> conic(last, it.vertex(0), it.vertex(1), it.weight());
+
+        double sum = 0.0;
+        for (uint32_t i = 0; i <= kStepCount; i++) {
+          double t = double(i) / double(kStepCount);
+          double factor = i == 0 || i == kStepCount ? 1.0 : i % 2u ? 4.0 : 2.0;
+          sum += factor * Geometry::cross(Geometry::eval_conic_precise(conic.vtx, conic.w, BLPoint(t, t)) - start, Geometry::conic_derivative_at(Geometry::conic_ref(conic), t));
+        }
+        area += sum / (3.0 * kStepCount) / 2.0;
+        last = conic[2];
+        it.advance<BL_PATH_CMD_CONIC>();
+        break;
+      }
+
       case BL_PATH_CMD_CLOSE:
         area += cross(last, start) / 2.0;
         last = start;
@@ -353,6 +377,12 @@ static BLPath flatten_cubics(const BLPath& path) noexcept {
         EXPECT_OK(out.quad_to(it.vertex(0), it.vertex(1)));
         last = it.vertex(1);
         it.advance<BL_PATH_CMD_QUAD>();
+        break;
+
+      case BL_PATH_CMD_CONIC:
+        EXPECT_OK(out.conic_to(it.vertex(0), it.vertex(1), it.weight()));
+        last = it.vertex(1);
+        it.advance<BL_PATH_CMD_CONIC>();
         break;
 
       case BL_PATH_CMD_CUBIC: {
@@ -517,6 +547,184 @@ static double distance_to_vertex(const BLPath& path, const BLPoint& p) noexcept 
     distance = bl_min(distance, Geometry::length(view.vertex_data[i], p));
   }
   return distance;
+}
+
+// Returns the largest distance between a circle and the conics of a path.
+static double distance_to_circle(const BLPath& path, const BLPoint& center, double radius) noexcept {
+  double max_distance = 0.0;
+  BLPoint last {};
+
+  PathIterator it(path.view());
+  while (it.has_command()) {
+    if (it.command() == BL_PATH_CMD_CONIC) {
+      Geometry::Conic<BLPoint> conic(last, it.vertex(0), it.vertex(1), it.weight());
+      for (uint32_t i = 0; i <= 16; i++) {
+        BLPoint p = Geometry::eval_conic_precise(conic.vtx, conic.w, BLPoint(i / 16.0, i / 16.0));
+        max_distance = bl_max(max_distance, bl_abs(Geometry::length(p, center) - radius));
+      }
+      last = conic[2];
+      it.advance<BL_PATH_CMD_CONIC>();
+    }
+    else {
+      size_t vertex_count = PathDetail::vertex_count_of_cmd(it.command());
+      if (vertex_count) {
+        last = it.vertex(vertex_count - 1u);
+      }
+      it.advance_non_conic(it.command());
+    }
+  }
+  return max_distance;
+}
+
+TEST_CASE(path_boolean_combine_conics) {
+  const BLFillRule kNonZero = BL_FILL_RULE_NON_ZERO;
+  BLPath empty;
+  BLPath result;
+
+  TEST_LOG("A circle that is cut stays on the circle");
+  {
+    BLPath circle;
+    BLPath box;
+    EXPECT_OK(circle.add_circle(BLCircle(60, 60, 50)));
+    EXPECT_OK(box.add_box(73, -10, 120, 81));
+
+    const double tolerances[] = { 0.1, 0.01, 0.0001 };
+    for (double tolerance : tolerances) {
+      EXPECT_OK(BLPath::combine(result, circle, empty, BL_BOOLEAN_OP_OR, kNonZero, kNonZero, tolerance));
+      EXPECT_EQ(count_commands(result, BL_PATH_CMD_CONIC), 4u);
+      EXPECT_EQ(count_commands(result, BL_PATH_CMD_MOVE), 1u);
+      EXPECT_EQ(count_commands(result, BL_PATH_CMD_LINE), 0u);
+      EXPECT_EQ(count_commands(result, BL_PATH_CMD_QUAD), 0u);
+      EXPECT_LT(distance_to_circle(result, BLPoint(60, 60), 50.0), 1e-9);
+
+      for (uint32_t op = 0; op <= BL_BOOLEAN_OP_MAX_VALUE; op++) {
+        EXPECT_OK(BLPath::combine(result, circle, box, BLBooleanOp(op), kNonZero, kNonZero, tolerance));
+        EXPECT_EQ(count_commands(result, BL_PATH_CMD_CONIC) != 0u, op != BL_BOOLEAN_OP_COPY);
+        EXPECT_EQ(count_commands(result, BL_PATH_CMD_QUAD), 0u);
+        EXPECT_EQ(count_commands(result, BL_PATH_CMD_CUBIC), 0u);
+        EXPECT_LT(distance_to_circle(result, BLPoint(60, 60), 50.0), 1e-6);
+        expect_region(result, circle, box, BLBooleanOp(op), kNonZero, kNonZero);
+      }
+    }
+  }
+
+  TEST_LOG("Circles that are rotated are equal");
+  {
+    const double radiuses[] = { 1.0, 10.0, 300.0, 10000.0 };
+    const double angles[] = { 0.0, 1.0, 30.0, 45.0, 77.0 };
+
+    for (double radius : radiuses) {
+      for (double angle : angles) {
+        for (BLGeometryDirection direction : { BL_GEOMETRY_DIRECTION_CW, BL_GEOMETRY_DIRECTION_CCW }) {
+          BLPath a;
+          BLPath b;
+          EXPECT_OK(a.add_circle(BLCircle(0, 0, radius)));
+          EXPECT_OK(b.add_circle(BLCircle(0, 0, radius), direction));
+          EXPECT_OK(b.transform(BLMatrix2D::make_rotation(angle * 0.017453292519943295)));
+
+          EXPECT_OK(BLPath::combine(result, a, b, BL_BOOLEAN_OP_OR, kNonZero, kNonZero));
+          EXPECT_EQ(count_commands(result, BL_PATH_CMD_MOVE), 1u);
+          EXPECT_LE(count_commands(result, BL_PATH_CMD_CONIC), 5u);
+          EXPECT_EQ(count_commands(result, BL_PATH_CMD_LINE), 0u);
+          EXPECT_LT(distance_to_circle(result, BLPoint(0, 0), radius), 1e-6 * radius);
+
+          EXPECT_OK(BLPath::combine(result, a, b, BL_BOOLEAN_OP_XOR, kNonZero, kNonZero));
+          EXPECT_TRUE(result.is_empty());
+        }
+      }
+    }
+  }
+
+  TEST_LOG("Arcs end where they cross, even if the other circle is close to them until their end");
+  {
+    constexpr double kDegree = 0.017453292519943295;
+    constexpr double kRadius = 15.582669875;
+
+    BLPath a;
+    BLPath b;
+    EXPECT_OK(a.add_circle(BLCircle(0, 0, kRadius)));
+    EXPECT_OK(a.transform(BLMatrix2D::make_rotation(13.900108194 * kDegree)));
+    EXPECT_OK(b.add_circle(BLCircle(0, 0, kRadius)));
+    EXPECT_OK(b.transform(BLMatrix2D::make_rotation(69.205680158 * kDegree)));
+    EXPECT_OK(b.translate(BLPoint(0.435814308, 0.078830752)));
+
+    BLPath intersection;
+    BLPath difference;
+    EXPECT_OK(BLPath::combine(result, a, b, BL_BOOLEAN_OP_OR, kNonZero, kNonZero, 0.01));
+    EXPECT_OK(BLPath::combine(intersection, a, b, BL_BOOLEAN_OP_AND, kNonZero, kNonZero, 0.01));
+    EXPECT_OK(BLPath::combine(difference, a, b, BL_BOOLEAN_OP_XOR, kNonZero, kNonZero, 0.01));
+    EXPECT_LE(bl_abs(bl_abs(signed_area(result)) - bl_abs(signed_area(intersection)) - bl_abs(signed_area(difference))), 0.2);
+  }
+
+  TEST_LOG("A small circle is equal to the same one made of cubics");
+  {
+    BLPath conics;
+    BLPath cubics;
+    EXPECT_OK(conics.add_circle(BLCircle(50, 50, 5)));
+
+    constexpr double k = 5.0 * 0.5522847498307936;
+    cubics.move_to(55, 50);
+    cubics.cubic_to(55, 50 + k, 50 + k, 55, 50, 55);
+    cubics.cubic_to(50 - k, 55, 45, 50 + k, 45, 50);
+    cubics.cubic_to(45, 50 - k, 50 - k, 45, 50, 45);
+    cubics.cubic_to(50 + k, 45, 55, 50 - k, 55, 50);
+    cubics.close();
+
+    EXPECT_OK(BLPath::combine(result, conics, cubics, BL_BOOLEAN_OP_XOR, kNonZero, kNonZero));
+    EXPECT_TRUE(result.is_empty());
+  }
+
+  TEST_LOG("Conics of any weight, together with other curves");
+  {
+    BLPath other;
+    other.move_to(10, 20);
+    other.cubic_to(90, 0, 110, 60, 60, 115);
+    other.quad_to(40, 50, 5, 90);
+    other.close();
+
+    const double weights[] = { 0.01, 0.2, 0.7, 1.0, 3.0, 50.0 };
+    for (double w : weights) {
+      BLPath a;
+      a.move_to(0, 60);
+      a.conic_to(20, -10, 115, 30, w);
+      a.conic_to(90, 120, 40, 100, 1.0 / w);
+      a.conic_to(70, 50, 0, 60, w);
+      a.close();
+
+      for (uint32_t op = 0; op <= BL_BOOLEAN_OP_MAX_VALUE; op++) {
+        EXPECT_OK(BLPath::combine(result, a, other, BLBooleanOp(op), kNonZero, kNonZero));
+        EXPECT_EQ(count_commands(result, BL_PATH_CMD_MOVE), count_commands(result, BL_PATH_CMD_CLOSE));
+        expect_region(result, a, other, BLBooleanOp(op), kNonZero, kNonZero);
+      }
+    }
+  }
+
+  TEST_LOG("Extreme weights are a line or a corner");
+  {
+    BLPath box;
+    EXPECT_OK(box.add_box(20, 20, 120, 80));
+
+    const double weights[] = { 1e-300, 1e-9, 1e9, 1e300 };
+    for (double w : weights) {
+      BLPath a;
+      a.move_to(10, 30);
+      a.conic_to(60, 120, 110, 30, w);
+      a.line_to(60, 5);
+      a.close();
+
+      BLPath expected;
+      expected.move_to(10, 30);
+      expected.line_to(w < 1.0 ? BLPoint(60, 30) : BLPoint(60, 120));
+      expected.line_to(110, 30);
+      expected.line_to(60, 5);
+      expected.close();
+
+      for (uint32_t op = 0; op <= BL_BOOLEAN_OP_MAX_VALUE; op++) {
+        EXPECT_OK(BLPath::combine(result, a, box, BLBooleanOp(op), kNonZero, kNonZero));
+        expect_region(result, expected, box, BLBooleanOp(op), kNonZero, kNonZero);
+      }
+    }
+  }
 }
 
 TEST_CASE(path_boolean_combine_curves) {
@@ -727,40 +935,6 @@ TEST_CASE(path_boolean_combine_curves) {
     EXPECT_LE(bl_abs(bl_abs(signed_area(result)) - 3.0), 0.2);
   }
 
-  TEST_LOG("Conics are approximated by quads");
-  {
-    BLPath circle;
-    BLPath empty;
-    EXPECT_OK(circle.add_circle(BLCircle(100, 100, 50)));
-
-    const double tolerances[] = { 0.1, 0.01, 0.0001 };
-    for (double tolerance : tolerances) {
-      EXPECT_OK(BLPath::combine(result, circle, empty, BL_BOOLEAN_OP_OR, kNonZero, kNonZero, tolerance));
-      EXPECT_EQ(count_commands(result, BL_PATH_CMD_CONIC), 0u);
-      EXPECT_EQ(count_commands(result, BL_PATH_CMD_LINE), 0u);
-
-      PathIterator it(result.view());
-      BLPoint last {};
-      while (it.has_command()) {
-        if (it.command() == BL_PATH_CMD_QUAD) {
-          BLPoint middle = last * 0.25 + it.vertex(0) * 0.5 + it.vertex(1) * 0.25;
-          last = it.vertex(1);
-          EXPECT_LE(bl_abs(Geometry::length(middle, BLPoint(100, 100)) - 50.0), tolerance);
-          EXPECT_LE(bl_abs(Geometry::length(last, BLPoint(100, 100)) - 50.0), tolerance);
-          it.advance<BL_PATH_CMD_QUAD>();
-        }
-        else if (it.command() == BL_PATH_CMD_MOVE) {
-          last = it.vertex(0);
-          it.advance<BL_PATH_CMD_MOVE>();
-        }
-        else {
-          EXPECT_EQ(it.command(), BL_PATH_CMD_CLOSE);
-          it.advance<BL_PATH_CMD_CLOSE>();
-        }
-      }
-    }
-  }
-
   TEST_LOG("The tolerance has to fit the size of the paths");
   {
     const double scales[] = { 1.0 / 1048576.0, 1.0, 1048576.0 };
@@ -794,9 +968,10 @@ TEST_CASE(path_boolean_combine_curves) {
         areas[i] = bl_abs(signed_area(result)) / scale / scale;
       }
 
-      // Less than a tenth of the tolerance along the outline.
+      // Crossings are not more precise than the tolerance if it's that small, as the squares of distances underflow. This is
+      // about a fifth of the tolerance along the outline.
       EXPECT_GT(areas[0], 2e8);
-      EXPECT_LE(bl_abs(areas[1] - areas[0]), 5000.0);
+      EXPECT_LE(bl_abs(areas[1] - areas[0]), 10000.0);
     }
   }
 }
@@ -825,7 +1000,6 @@ TEST_CASE(path_boolean_combine) {
         BLPath result;
         EXPECT_OK(BLPath::combine(result, star, curves, BLBooleanOp(op), a_fill_rule, b_fill_rule));
         EXPECT_EQ(count_commands(result, BL_PATH_CMD_MOVE), count_commands(result, BL_PATH_CMD_CLOSE));
-        EXPECT_EQ(count_commands(result, BL_PATH_CMD_CONIC), 0u);
         expect_region(result, star, curves, BLBooleanOp(op), a_fill_rule, b_fill_rule);
       }
     }

@@ -15,27 +15,18 @@ namespace bl::PathBoolean {
 
 using Geometry::SnapRound::Curve;
 using Geometry::SnapRound::CurveType;
+using Geometry::SnapRound::last_vertex_index;
 
 // bl::PathBoolean - Reading
 // =========================
 
-//! Conics with a larger weight are halved before they are approximated by quads of equal steps, as those would miss the
-//! sharp bend of a heavy conic.
-static constexpr double kMaxConicWeight = 2.0;
+//! Weights of conics are limited to this, and its inverse. That moves a curve by less than its size times 1e-14, so by about
+//! a pixel at most. With more, parts near the ends would take less time than a double can tell apart.
+static constexpr double kMaxConicWeight = 1e14;
 
-//! Returns whether a conic is so close to the line between its ends that its weight doesn't matter.
-static BL_INLINE bool is_conic_flat(Geometry::ConicRef conic, double max_distance) noexcept {
-  BLPoint line = conic[2] - conic[0];
-  BLPoint v = conic[1] - conic[0];
-
-  // The conic is inside of its control polygon, so it's enough that the control point is close to the line.
-  double length_sq = Geometry::magnitude_squared(line);
-  if (length_sq != 0.0) {
-    v -= line * bl_clamp(Geometry::dot(v, line) / length_sq, 0.0, 1.0);
-  }
-
-  return Geometry::magnitude_squared(v) <= Math::square(max_distance);
-}
+//! Conics are halved until their weight is at most this, and at least its inverse. Otherwise a conic spends nearly all of its
+//! time in a small part of the curve, and times are not precise enough for the rest.
+static constexpr double kMaxEvenConicWeight = 8.0;
 
 class CurveReader {
 public:
@@ -43,7 +34,6 @@ public:
 
   ArenaAllocator* _allocator;
   ArenaVector<Curve>& _dst;
-  double _simplify_tolerance;
   double _max_coordinate;
 
   BLPoint _start {};
@@ -51,10 +41,9 @@ public:
   uint32_t _figure_index = 0;
   bool _is_open = false;
 
-  BL_INLINE CurveReader(ArenaAllocator* allocator, ArenaVector<Curve>& dst, double simplify_tolerance, double max_coordinate) noexcept
+  BL_INLINE CurveReader(ArenaAllocator* allocator, ArenaVector<Curve>& dst, double max_coordinate) noexcept
     : _allocator(allocator),
       _dst(dst),
-      _simplify_tolerance(simplify_tolerance),
       _max_coordinate(max_coordinate) {}
 
   [[nodiscard]]
@@ -136,13 +125,14 @@ public:
 
   //! Adds a curve from the last vertex, `vertices` are the ones after it.
   [[nodiscard]]
-  BL_INLINE BLResult add_curve(CurveType type, const BLPoint* vertices) noexcept {
+  BL_INLINE BLResult add_curve(CurveType type, const BLPoint* vertices, double weight = 1.0) noexcept {
     Curve curve {};
     curve.type = type;
+    curve.w = weight;
     curve.figure_index = _figure_index;
     curve.vtx[0] = _last;
 
-    for (size_t i = 0; i < size_t(type); i++) {
+    for (size_t i = 0; i < last_vertex_index(type); i++) {
       curve.vtx[i + 1] = vertices[i];
     }
 
@@ -150,29 +140,15 @@ public:
     return _dst.append(_allocator, curve);
   }
 
-  //! Adds quads that replace a conic, which starts at the last vertex.
-  [[nodiscard]]
-  BLResult add_conic_quads(Geometry::ConicRef conic) noexcept {
-    if (is_conic_flat(conic, _simplify_tolerance)) {
-      return add_curve(CurveType::kQuad, conic.vtx + 1);
-    }
-
-    // The weight of both halves is `sqrt((1 + w) / 2)`, so even the largest one is small enough after 10 times. This also
-    // can't overflow, unlike splitting a conic with a huge weight somewhere else.
-    if (conic.w > kMaxConicWeight) {
-      Geometry::Conic<BLPoint> a;
-      Geometry::Conic<BLPoint> b;
-      Geometry::conic_split(conic, Geometry::conic_out(a), Geometry::conic_out(b));
-
-      BL_PROPAGATE(add_conic_quads(Geometry::conic_ref(a)));
-      return add_conic_quads(Geometry::conic_ref(b));
-    }
-
-    return Geometry::approximate_conic_with_quads(conic, _simplify_tolerance, [&](Geometry::QuadRef quad) noexcept -> BLResult {
-      return add_curve(CurveType::kQuad, quad.vtx + 1);
-    });
+  //! Halves a conic.
+  //!
+  //! Not inlined, because compilers that use FMA can otherwise calculate the shared vertex twice, even if it's copied, and
+  //! round it differently.
+  static BL_NOINLINE void halve_conic(Geometry::ConicRef conic, Geometry::Conic<BLPoint>& a, Geometry::Conic<BLPoint>& b) noexcept {
+    Geometry::conic_split(conic, Geometry::conic_out(a), Geometry::conic_out(b));
   }
 
+  //! Adds a conic from the last vertex, in parts if its weight is very small or large.
   [[nodiscard]]
   BLResult add_conic(const BLPoint* vertices, double weight) noexcept {
     // The weight of a conic that is part of a figure is always positive, others go through infinity.
@@ -180,9 +156,17 @@ public:
       return bl_make_error(BL_ERROR_INVALID_GEOMETRY);
     }
 
-    // The last quad ends exactly where the conic does, so there is no gap before the next curve.
-    Geometry::Conic<BLPoint> conic(_last, vertices[0], vertices[1], weight);
-    return add_conic_quads(Geometry::conic_ref(conic));
+    if (weight >= 1.0 / kMaxEvenConicWeight && weight <= kMaxEvenConicWeight) {
+      return add_curve(CurveType::kConic, vertices, weight);
+    }
+
+    BLPoint vtx[3] = { _last, vertices[0], vertices[1] };
+    Geometry::Conic<BLPoint> a;
+    Geometry::Conic<BLPoint> b;
+    halve_conic(Geometry::conic_ref(vtx, bl_clamp(weight, 1.0 / kMaxConicWeight, kMaxConicWeight)), a, b);
+
+    BL_PROPAGATE(add_conic(a.vtx + 1, a.w));
+    return add_conic(b.vtx + 1, b.w);
   }
 
   //! Only areas are operated on, so figures are always closed. The comparison is exact, as a gap of any size could
@@ -233,10 +217,10 @@ static BL_INLINE bool quadratic_roots(double a, double half_b, double c, double&
   return true;
 }
 
-//! Finds the turns of a quad or cubic that is on a straight line, others have none.
+//! Finds the turns of a quad, cubic, or conic that is on a straight line, others have none.
 static CurveTurns find_turns(const Curve& curve, double tolerance) noexcept {
   CurveTurns turns;
-  size_t last = size_t(curve.type);
+  size_t last = last_vertex_index(curve.type);
 
   // The line goes from the start of the curve to the vertex that is the furthest from it.
   BLPoint line {};
@@ -266,13 +250,20 @@ static CurveTurns find_turns(const Curve& curve, double tolerance) noexcept {
     }
   }
   else {
-    Geometry::CubicDerivativeCoefficients dc = Geometry::cubic_derivative_coefficients(Geometry::cubic_ref(curve.vtx));
+    auto add_turns = [&](const auto& dc) noexcept {
+      double t0;
+      double t1;
+      if (quadratic_roots(Geometry::dot(dc.a, line), 0.5 * Geometry::dot(dc.b, line), Geometry::dot(dc.c, line), t0, t1)) {
+        add_turn(t0);
+        add_turn(t1);
+      }
+    };
 
-    double t0;
-    double t1;
-    if (quadratic_roots(Geometry::dot(dc.a, line), 0.5 * Geometry::dot(dc.b, line), Geometry::dot(dc.c, line), t0, t1)) {
-      add_turn(t0);
-      add_turn(t1);
+    if (curve.type == CurveType::kConic) {
+      add_turns(Geometry::conic_derivative_coefficients(curve.vtx, curve.w));
+    }
+    else {
+      add_turns(Geometry::cubic_derivative_coefficients(Geometry::cubic_ref(curve.vtx)));
     }
   }
 
@@ -304,9 +295,10 @@ static BLResult replace_folded_curves(ArenaAllocator* allocator, ArenaVector<Cur
 
     for (size_t k = 0; k < turns.size(); k++) {
       line.vtx[0] = line.vtx[1];
-      line.vtx[1] = curve.type == CurveType::kQuad
-        ? Geometry::quad_evaluate_precise(Geometry::quad_ref(curve.vtx), turns[k])
-        : Geometry::cubic_evaluate_precise(Geometry::cubic_ref(curve.vtx), turns[k]);
+      line.vtx[1] =
+        curve.type == CurveType::kQuad  ? Geometry::quad_evaluate_precise(Geometry::quad_ref(curve.vtx), turns[k]) :
+        curve.type == CurveType::kConic ? Geometry::eval_conic_precise(curve.vtx, curve.w, BLPoint(turns[k], turns[k])) :
+                                          Geometry::cubic_evaluate_precise(Geometry::cubic_ref(curve.vtx), turns[k]);
       BL_PROPAGATE(curves.append(allocator, line));
     }
 
@@ -326,7 +318,6 @@ BLResult read_curves(
   ArenaAllocator* allocator,
   ArenaVector<Curve>& dst,
   BLPathView view,
-  double simplify_tolerance,
   double fold_tolerance,
   double max_coordinate) noexcept {
 
@@ -334,7 +325,7 @@ BLResult read_curves(
   BL_PROPAGATE(dst.reserve(allocator, dst.size() + view.vertex_count));
 
   size_t start = dst.size();
-  BL_PROPAGATE(CurveReader(allocator, dst, simplify_tolerance, max_coordinate).read(view));
+  BL_PROPAGATE(CurveReader(allocator, dst, max_coordinate).read(view));
   return replace_folded_curves(allocator, dst, start, fold_tolerance);
 }
 
@@ -638,7 +629,7 @@ static BLResult sweep(ArenaAllocator* allocator, RefGraph& dst, const ArenaVecto
 static BLBox vertex_bounding_box(const ArenaVector<Curve>& curves) noexcept {
   BLBox box(Math::inf<double>(), Math::inf<double>(), -Math::inf<double>(), -Math::inf<double>());
   for (const Curve& curve : curves) {
-    for (size_t i = 0; i <= size_t(curve.type); i++) {
+    for (size_t i = 0; i <= last_vertex_index(curve.type); i++) {
       Geometry::bound(box, curve.vtx[i]);
     }
   }
@@ -656,7 +647,6 @@ BLResult combine_paths(
 
   // Further out, doubles are too coarse for the grid and results get wrong. Cross products must not overflow either.
   double max_coordinate = bl_min(1e14 * tolerance, 1e150);
-  double simplify_tolerance = 0.5 * tolerance;
   double fold_tolerance = kMaxFoldError * tolerance;
 
   ArenaAllocator allocator(65536);
@@ -665,9 +655,9 @@ BLResult combine_paths(
 
   // The result doesn't depend on A if it's just B.
   if (op != BL_BOOLEAN_OP_COPY) {
-    BL_PROPAGATE(read_curves(&allocator, a_curves, a, simplify_tolerance, fold_tolerance, max_coordinate));
+    BL_PROPAGATE(read_curves(&allocator, a_curves, a, fold_tolerance, max_coordinate));
   }
-  BL_PROPAGATE(read_curves(&allocator, b_curves, b, simplify_tolerance, fold_tolerance, max_coordinate));
+  BL_PROPAGATE(read_curves(&allocator, b_curves, b, fold_tolerance, max_coordinate));
 
   // Rounding can't change that this is empty. It keeps the order of coordinates, so outlines can meet, but not cross.
   if (op == BL_BOOLEAN_OP_AND && !Geometry::overlaps(vertex_bounding_box(a_curves), vertex_bounding_box(b_curves))) {
@@ -676,7 +666,7 @@ BLResult combine_paths(
 
   Geometry::SnapRound::EdgeStoreOptions options;
   options.precision = 1.0 / tolerance;
-  options.simplify_tolerance = simplify_tolerance;
+  options.simplify_tolerance = 0.5 * tolerance;
   options.split_quad_tolerance = 10000.0 * tolerance;
   options.flatten_tolerance = 0.5;
 

@@ -17,6 +17,7 @@ using SnapRound::TimeRange;
 using SnapRound::closest_time;
 using SnapRound::cubic_derivative;
 using SnapRound::curve_to_cubic;
+using SnapRound::last_vertex_index;
 
 // bl::Geometry::PathGraph - AdjacencyLists
 // ========================================
@@ -142,7 +143,7 @@ private:
 
     // Control points are close enough to the size of a curve.
     for (const Curve& curve : curves) {
-      for (size_t i = 0; i <= size_t(curve.type); i++) {
+      for (size_t i = 0; i <= last_vertex_index(curve.type); i++) {
         bound(boxes[curve.figure_index], curve.vtx[i]);
       }
     }
@@ -375,7 +376,7 @@ static BL_INLINE bool is_same_time(double a, double b) noexcept {
 
 static Curve reverse_curve(const Curve& curve) noexcept {
   Curve out = curve;
-  size_t last = size_t(curve.type);
+  size_t last = last_vertex_index(curve.type);
 
   for (size_t i = 0; i <= last; i++) {
     out.vtx[i] = curve.vtx[last - i];
@@ -407,6 +408,10 @@ static Curve split_curve_between(const Curve& curve, double t0, double t1) noexc
     case CurveType::kCubic:
       cubic_split_between(cubic_ref(curve.vtx), cubic_out(out.vtx), t0, t1);
       break;
+
+    case CurveType::kConic:
+      conic_split_between(curve.conic(), conic_out(out.vtx, out.w), t0, t1);
+      break;
   }
 
   return out;
@@ -418,6 +423,8 @@ static BL_INLINE BLPoint evaluate_curve(const Curve& curve, double t) noexcept {
       return lerp(curve.vtx[0], curve.vtx[1], t);
     case CurveType::kQuad:
       return quad_evaluate_precise(quad_ref(curve.vtx), t);
+    case CurveType::kConic:
+      return eval_conic_precise(curve.vtx, curve.w, BLPoint(t, t));
     default:
       return cubic_evaluate_precise(cubic_ref(curve.vtx), t);
   }
@@ -429,16 +436,25 @@ static BL_INLINE BLPoint curve_derivative(const Curve& curve, double t) noexcept
       return curve.vtx[1] - curve.vtx[0];
     case CurveType::kQuad:
       return (lerp(curve.vtx[1], curve.vtx[2], t) - lerp(curve.vtx[0], curve.vtx[1], t)) * 2.0;
+    case CurveType::kConic:
+      return conic_derivative_at(curve.conic(), t);
     default:
       return cubic_derivative(curve.vtx, t);
   }
 }
 
-//! Returns the width or height of the bounding box of a curve, whichever is larger.
-static double curve_size(const Curve& curve) noexcept {
+static BL_INLINE double size_of_box(const BLBox& box) noexcept { return bl_max(box.x1 - box.x0, box.y1 - box.y0); }
+
+//! Returns a box around both ends of a curve.
+static BL_INLINE BLBox box_of_ends(const Curve& curve) noexcept {
   BLPoint first = curve.first();
   BLPoint last = curve.last();
-  BLBox box(bl_min(first.x, last.x), bl_min(first.y, last.y), bl_max(first.x, last.x), bl_max(first.y, last.y));
+  return BLBox(bl_min(first.x, last.x), bl_min(first.y, last.y), bl_max(first.x, last.x), bl_max(first.y, last.y));
+}
+
+//! Returns the width or height of the bounding box of a curve, whichever is larger.
+static double curve_size(const Curve& curve) noexcept {
+  BLBox box = box_of_ends(curve);
 
   if (curve.type == CurveType::kQuad) {
     bound(box, quad_extrema_point(quad_ref(curve.vtx)));
@@ -449,8 +465,11 @@ static double curve_size(const Curve& curve) noexcept {
     bound(box, extrema[0]);
     bound(box, extrema[1]);
   }
+  else if (curve.type == CurveType::kConic) {
+    bound(box, conic_extrema_point(curve.vtx, curve.w));
+  }
 
-  return bl_max(box.x1 - box.x0, box.y1 - box.y0);
+  return size_of_box(box);
 }
 
 // bl::Geometry::PathGraph - CurveFollower
@@ -467,28 +486,41 @@ public:
   //! Square of the cosine of the largest angle between a piece and the curve, 45 degrees.
   static inline constexpr double kMinCosineSq = 0.5;
 
-  BLPoint _vtx[4];
+  //! Number of steps when comparing the points of a conic with another curve. Neither can turn often enough to get away and
+  //! back between two of them.
+  static inline constexpr uint32_t kConicSteps = 8;
+
+  //! Cubic or conic, all other curves are converted to a cubic.
+  Curve _curve;
   double _tolerance_sq;
 
   //! `tolerance` is how far a piece may be from the curve. It's lowered for small curves, or everything would be close
   //! to them.
-  BL_INLINE CurveFollower(const Curve& curve, double tolerance) noexcept {
-    curve_to_cubic(curve, _vtx);
-    tolerance = bl_min(tolerance, kMaxRelativeTolerance * curve_size(curve));
+  BL_INLINE CurveFollower(const Curve& curve, double tolerance) noexcept
+    : _curve(to_cubic_or_conic(curve)) {
+    // The bounds are slow to compute, and only matter if the ends are close.
+    if (kMaxRelativeTolerance * size_of_box(box_of_ends(curve)) < tolerance) {
+      tolerance = bl_min(tolerance, kMaxRelativeTolerance * curve_size(curve));
+    }
     _tolerance_sq = tolerance * tolerance;
   }
 
   //! Moves `t` from the time where `piece` starts to the time where it ends, or the opposite if going back. Returns
   //! false if the piece doesn't stay close to the curve, or has another direction.
   bool follow(const Curve& piece, double& t, bool is_forward) const noexcept {
-    BLPoint cubic[4];
-    curve_to_cubic(piece, cubic);
-
     // Never move the other way, the piece may be shorter than the tolerance.
-    double end = is_forward ? bl_max(closest_time(_vtx, cubic[3], t), t)
-                            : bl_min(closest_time(_vtx, cubic[0], t), t);
+    double end = is_forward ? bl_max(closest_time_to(piece.last(), t), t)
+                            : bl_min(closest_time_to(piece.first(), t), t);
+    double t0 = bl_min(t, end);
+    double t1 = bl_max(t, end);
 
-    if (!is_close(cubic, bl_min(t, end), bl_max(t, end))) {
+    bool has_conic = is_conic() || piece.type == CurveType::kConic;
+    if (!(has_conic ? are_points_close(piece, t0, t1) : are_cubics_close(piece, t0, t1))) {
+      return false;
+    }
+
+    // Without the direction, the two sides of a thin shape are close too.
+    if (!is_same_direction(piece, (t0 + t1) / 2.0)) {
       return false;
     }
 
@@ -498,29 +530,72 @@ public:
 
   //! Returns whether the curve stays within the tolerance between two times.
   bool is_same_place(double t0, double t1) const noexcept {
-    BLPoint part[4];
-    cubic_split_between(cubic_ref(_vtx), cubic_out(part), t0, t1);
+    Curve part = split_curve_between(_curve, t0, t1);
 
-    return length_squared(part[0], part[1]) <= _tolerance_sq &&
-           length_squared(part[0], part[2]) <= _tolerance_sq &&
-           length_squared(part[0], part[3]) <= _tolerance_sq;
-  }
-
-private:
-  bool is_close(const BLPoint* piece, double t0, double t1) const noexcept {
-    BLPoint part[4];
-    cubic_split_between(cubic_ref(_vtx), cubic_out(part), t0, t1);
-
-    // Two cubics are never further apart than their control points.
-    for (size_t i = 0; i < 4; i++) {
-      if (magnitude_squared(part[i] - piece[i]) > _tolerance_sq) {
+    for (size_t i = 1; i <= last_vertex_index(part.type); i++) {
+      if (!(length_squared(part.vtx[0], part.vtx[i]) <= _tolerance_sq)) {
         return false;
       }
     }
 
-    // Otherwise the two sides of a thin shape are close too. A piece without length has no direction, and is fine.
-    BLPoint chord = piece[3] - piece[0];
-    BLPoint derivative = cubic_derivative(_vtx, (t0 + t1) / 2.0);
+    return true;
+  }
+
+private:
+  static BL_INLINE Curve to_cubic_or_conic(const Curve& curve) noexcept {
+    if (curve.type == CurveType::kConic) {
+      return curve;
+    }
+
+    Curve cubic {};
+    cubic.type = CurveType::kCubic;
+    curve_to_cubic(curve, cubic.vtx);
+    return cubic;
+  }
+
+  BL_INLINE bool is_conic() const noexcept { return _curve.type == CurveType::kConic; }
+
+  BL_INLINE double closest_time_to(const BLPoint& p, double t) const noexcept {
+    return is_conic() ? closest_time(_curve.conic(), p, t) : closest_time(_curve.vtx, p, t);
+  }
+
+  //! Returns whether the curve between two times is close to a piece, if neither of them is a conic.
+  bool are_cubics_close(const Curve& piece, double t0, double t1) const noexcept {
+    BLPoint other[4];
+    BLPoint part[4];
+    curve_to_cubic(piece, other);
+    cubic_split_between(cubic_ref(_curve.vtx), cubic_out(part), t0, t1);
+
+    // Two cubics are never further apart than their control points.
+    for (size_t i = 0; i < 4; i++) {
+      if (magnitude_squared(part[i] - other[i]) > _tolerance_sq) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  //! The same if at least one of them is a conic. There is no such simple limit then, as equal shapes can have different
+  //! times, so this compares points.
+  bool are_points_close(const Curve& piece, double t0, double t1) const noexcept {
+    for (uint32_t i = 0; i <= kConicSteps; i++) {
+      double step = double(i) / double(kConicSteps);
+      BLPoint p = evaluate_curve(piece, step);
+      double t = bl_clamp(closest_time_to(p, lerp(t0, t1, step)), t0, t1);
+
+      if (length_squared(p, evaluate_curve(_curve, t)) > _tolerance_sq) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  BL_INLINE bool is_same_direction(const Curve& piece, double t) const noexcept {
+    // A piece without length has no direction, and is fine.
+    BLPoint chord = piece.last() - piece.first();
+    BLPoint derivative = curve_derivative(_curve, t);
     double cosine = dot(chord, derivative);
     return cosine >= 0.0 && cosine * cosine >= kMinCosineSq * magnitude_squared(chord) * magnitude_squared(derivative);
   }
@@ -542,6 +617,9 @@ static constexpr double kStitchTolerance = SnapRound::kMaxSliverWidth;
 //! How far apart the vertices of equal curves may be, in pixels. Only leaves room for rounding errors.
 static constexpr double kSameCurveEpsilon = 1e-8;
 
+//! How far apart the weights of equal conics may be.
+static constexpr double kSameWeightEpsilon = 1e-10;
+
 //! Edge of the graph, with the part of an input curve that it refers to.
 struct CurvePiece {
   uint32_t from;
@@ -560,8 +638,12 @@ static BL_INLINE bool is_same_curve(const CurvePiece& a, const CurvePiece& b, do
     return false;
   }
 
+  if (a.curve.type == CurveType::kConic && !(bl_abs(a.curve.w - b.curve.w) <= kSameWeightEpsilon)) {
+    return false;
+  }
+
   double epsilon = kSameCurveEpsilon * pixel_size;
-  for (size_t i = 0; i <= size_t(a.curve.type); i++) {
+  for (size_t i = 0; i <= last_vertex_index(a.curve.type); i++) {
     if (!(bl_abs(a.curve.vtx[i].x - b.curve.vtx[i].x) <= epsilon && bl_abs(a.curve.vtx[i].y - b.curve.vtx[i].y) <= epsilon)) {
       return false;
     }
@@ -698,6 +780,7 @@ public:
     BL_INLINE const Curve& curve() const noexcept { return edge->piece->curve; }
     BL_INLINE double& time() const noexcept { return is_last ? edge->range.t1 : edge->range.t0; }
     BL_INLINE bool is_end_of_curve() const noexcept { return is_same_time(time(), is_last ? 1.0 : 0.0); }
+    BL_INLINE const BLPoint& end_of_curve() const noexcept { return is_last ? curve().last() : curve().first(); }
   };
 
   ArenaAllocator* _allocator;
@@ -780,7 +863,7 @@ private:
   bool find_corner(const BLPoint& p, BLPoint& corner_out) const noexcept {
     for (const End& end : _ends) {
       if (end.is_end_of_curve()) {
-        corner_out = end.is_last ? end.curve().last() : end.curve().first();
+        corner_out = end.end_of_curve();
         if (is_close(corner_out, p, kMaxCornerError)) {
           return true;
         }
@@ -862,6 +945,10 @@ private:
       return dot(corner - curve.first(), direction) / magnitude_squared(direction);
     }
 
+    if (curve.type == CurveType::kConic) {
+      return closest_time(curve.conic(), corner, end.time());
+    }
+
     BLPoint cubic[4];
     curve_to_cubic(curve, cubic);
     return closest_time(cubic, corner, end.time());
@@ -874,8 +961,10 @@ private:
   }
 
   //! Moves the end of an edge along its curve. Otherwise the control points would still be those of the old corner.
-  static void move_end(const End& end, const BLPoint& corner) noexcept {
-    if (end.is_end_of_curve()) {
+  void move_end(const End& end, const BLPoint& corner) const noexcept {
+    // An edge can also reach the end of its curve because it replaces pieces of another one. If those cross at a small
+    // angle, then the corner can be far away from there.
+    if (end.is_end_of_curve() && length(corner, end.end_of_curve()) <= kMaxCornerError * _pixel_size) {
       return;
     }
 
@@ -946,7 +1035,7 @@ public:
     BL_PROPAGATE(_dst.curves.reserve(_allocator, _edges.size()));
     for (const StitchedEdge& edge : _edges) {
       Curve part = split_curve_between(edge.piece->curve, edge.range.t0, edge.range.t1);
-      _dst.curves.append_unsafe(EdgeCurve{part.type, {part.vtx[1], part.vtx[2]}});
+      _dst.curves.append_unsafe(EdgeCurve{part.type, {part.vtx[1], part.vtx[2]}, part.w});
     }
 
     return BL_SUCCESS;
@@ -1226,7 +1315,7 @@ private:
     const EdgeCurve& curve = _graph.curves[edge_index];
 
     BLPoint vtx[4];
-    size_t last = size_t(curve.type);
+    size_t last = last_vertex_index(curve.type);
 
     vtx[0] = _graph.nodes[edge.from];
     for (size_t i = 1; i < last; i++) {
@@ -1326,7 +1415,8 @@ private:
     // One move and close per figure, and there can't be more figures than chains.
     size_t byte_size = _chains.size() * (BLPath::MoveTo::kByteSize + BLPath::Close::kByteSize);
     for (const EdgeCurve& curve : _graph.curves) {
-      byte_size += size_t(curve.type) * sizeof(BLPoint) + 1u;
+      byte_size += curve.type == CurveType::kConic ? BLPath::ConicTo::kByteSize
+                                                   : last_vertex_index(curve.type) * sizeof(BLPoint) + 1u;
     }
 
     if (byte_size == 0) {
@@ -1385,6 +1475,10 @@ private:
 
         case CurveType::kCubic:
           appender.cubic_to(curve.control[0], curve.control[1], end);
+          break;
+
+        case CurveType::kConic:
+          appender.conic_to(curve.control[0], end, curve.weight);
           break;
       }
     }

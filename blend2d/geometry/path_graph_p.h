@@ -60,8 +60,10 @@ public:
 //! Curve of an edge without its end points, which are the nodes of the edge.
 struct EdgeCurve {
   CurveType type;
-  //! Control points - none for lines, one for quads, and two for cubics.
+  //! Control points - none for lines, one for quads and conics, and two for cubics.
   BLPoint control[2];
+  //! Weight of a conic, not used by other curves.
+  double weight;
 };
 
 //! Nodes and edges, without what the edges look like.

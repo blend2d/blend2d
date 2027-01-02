@@ -22,7 +22,7 @@ static constexpr double kMaxFoldError = 0.1;
 
 //! Appends all curves of a path to `dst`, open figures are closed by a line.
 //!
-//! Conics are approximated by quads within `simplify_tolerance`.
+//! Conics with a very small or large weight are split into several ones, as their times would not be precise enough.
 //!
 //! Curves that turn back on a straight line, up to `fold_tolerance`, are replaced by lines. The parts of such a curve
 //! cover each other, and flattening would split each of them at other points, which then round to different pixels and
@@ -36,7 +36,6 @@ BL_HIDDEN BLResult read_curves(
   ArenaAllocator* allocator,
   ArenaVector<Geometry::SnapRound::Curve>& dst,
   BLPathView view,
-  double simplify_tolerance,
   double fold_tolerance,
   double max_coordinate) noexcept;
 

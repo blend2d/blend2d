@@ -1177,8 +1177,9 @@ public:
   //!     anywhere, as they are usually left over where the outlines are meant to be the same. Except for regions of \ref
   //!     BL_BOOLEAN_OP_OR, and those that are not thin compared to the figures they come from. This also removes thin parts
   //!     that were intended, use a smaller tolerance to keep them.
-  //!   - Conics are approximated by quadratic curves. This includes circles, ellipses, arcs, and rounded rectangles. Other
-  //!     curves keep their type, unless they turn back on a straight line - these are replaced by lines.
+  //!   - Curves keep their type, so circles, ellipses, arcs, and rounded rectangles still consist of conics. Except for
+  //!     curves that turn back on a straight line, which are replaced by lines. Conics with a weight that is less than 1/8
+  //!     or more than 8 are split into several ones.
   //!   - Lines and curves that were not cut are usually the same as before, but they can start at another vertex and go in the
   //!     other direction.
   //!

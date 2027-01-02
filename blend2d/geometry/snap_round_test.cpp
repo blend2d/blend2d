@@ -298,6 +298,34 @@ static double distance_to_line(const BLPoint& p, const BLPoint& p0, const BLPoin
   return bl_abs(cross(p1 - p0, p - p0)) / length(p0, p1);
 }
 
+// The same circle made of conics, which starts at an angle.
+static void make_conic_circle(Curve* curves, double x, double y, double r, double angle) noexcept {
+  BLPoint center(x, y);
+  BLPoint d0(r * Math::cos(angle), r * Math::sin(angle));
+
+  for (uint32_t i = 0; i < 4; i++) {
+    // Exact, so arcs that start at an axis don't turn back.
+    BLPoint d1(-d0.y, d0.x);
+    curves[i] = Curve{};
+    curves[i].type = CurveType::kConic;
+    curves[i].vtx[0] = center + d0;
+    curves[i].vtx[1] = center + d0 + d1;
+    curves[i].vtx[2] = center + d1;
+    curves[i].w = Math::sqrt(0.5);
+    d0 = d1;
+  }
+}
+
+static BLPoint evaluate_curve(const Curve& curve, double t) noexcept {
+  if (curve.type == CurveType::kConic) {
+    return eval_conic_precise(curve.vtx, curve.w, BLPoint(t, t));
+  }
+
+  BLPoint cubic[4] {};
+  curve_to_cubic(curve, cubic);
+  return cubic_evaluate_precise(cubic_ref(cubic), t);
+}
+
 // Splits a piece until only lines are left, and returns how many.
 static uint32_t split_into_lines(EdgeStore& store, uint32_t piece_index) noexcept {
   bool is_split = false;
@@ -324,49 +352,56 @@ TEST_CASE(geometry_snap_round_chains) {
   static constexpr double kSimplifyTolerance = 0.005;
   static constexpr double kFlattenTolerance = 0.5;
 
-  Curve circle[4];
-  make_circle(circle, 50, 50, 30);
+  for (bool is_conic : {false, true}) {
+    Curve circle[4];
+    if (is_conic) {
+      make_conic_circle(circle, 50, 50, 30, 0.0);
+    }
+    else {
+      make_circle(circle, 50, 50, 30);
+    }
 
-  ArenaAllocator allocator(4096);
-  EdgeStore store(&allocator, EdgeStoreOptions{kPrecision, kSimplifyTolerance, 100.0, kFlattenTolerance});
-  EXPECT_EQ(store.init(Span<const Curve>(circle, 4), Span<const Curve>()), BL_SUCCESS);
+    ArenaAllocator allocator(4096);
+    EdgeStore store(&allocator, EdgeStoreOptions{kPrecision, kSimplifyTolerance, 100.0, kFlattenTolerance});
+    EXPECT_EQ(store.init(Span<const Curve>(circle, 4), Span<const Curve>()), BL_SUCCESS);
 
-  TEST_LOG("Curves that go in one direction stay whole until they are split");
-  EXPECT_EQ(store.chain_count(), 4u);
-  EXPECT_EQ(store.segments().size(), 4u);
+    TEST_LOG("Curves that go in one direction stay whole until they are split");
+    EXPECT_EQ(store.chain_count(), 4u);
+    EXPECT_EQ(store.segments().size(), 4u);
 
-  TEST_LOG("All parts of a chain are connected, and as close to the curve as the tolerances say");
-  for (uint32_t i = 0; i < 4; i++) {
-    Piece whole = store.pieces().data()[i];
-    EXPECT_FALSE(whole.is_line());
+    TEST_LOG("All parts of a chain are connected, and as close to the curve as the tolerances say");
+    for (uint32_t i = 0; i < 4; i++) {
+      Piece whole = store.pieces().data()[i];
+      EXPECT_FALSE(whole.is_line());
 
-    uint32_t line_count = split_into_lines(store, i);
-    EXPECT_GT(line_count, 8u);
+      uint32_t line_count = split_into_lines(store, i);
+      EXPECT_GT(line_count, 8u);
 
-    BLPoint last = whole.p0;
-    double last_time = 0.0;
-    uint32_t count = 0;
+      BLPoint last = whole.p0;
+      double last_time = 0.0;
+      uint32_t count = 0;
 
-    EXPECT_EQ(store._visit_pieces(i, [&](const Piece& piece, uint32_t) noexcept -> BLResult {
-      CurveRef ref = store.ref_of(piece);
-      EXPECT_EQ(ref.curve_index, i);
-      EXPECT_EQ(piece.p0, last);
-      EXPECT_LT(bl_abs(ref.range.t0 - last_time), 1e-12);
-      EXPECT_LT(ref.range.t0, ref.range.t1);
+      EXPECT_EQ(store._visit_pieces(i, [&](const Piece& piece, uint32_t) noexcept -> BLResult {
+        CurveRef ref = store.ref_of(piece);
+        EXPECT_EQ(ref.curve_index, i);
+        EXPECT_EQ(piece.p0, last);
+        EXPECT_LT(bl_abs(ref.range.t0 - last_time), 1e-12);
+        EXPECT_LT(ref.range.t0, ref.range.t1);
 
-      double t = (ref.range.t0 + ref.range.t1) * 0.5;
-      BLPoint middle = cubic_evaluate_precise(cubic_ref(circle[i].vtx), t) * kPrecision;
-      EXPECT_LE(distance_to_line(middle, piece.p0, piece.p1), kFlattenTolerance + 1.2 * kSimplifyTolerance * kPrecision);
+        double t = (ref.range.t0 + ref.range.t1) * 0.5;
+        BLPoint middle = evaluate_curve(circle[i], t) * kPrecision;
+        EXPECT_LE(distance_to_line(middle, piece.p0, piece.p1), kFlattenTolerance + 1.2 * kSimplifyTolerance * kPrecision);
 
-      last = piece.p1;
-      last_time = ref.range.t1;
-      count++;
-      return BL_SUCCESS;
-    }), BL_SUCCESS);
+        last = piece.p1;
+        last_time = ref.range.t1;
+        count++;
+        return BL_SUCCESS;
+      }), BL_SUCCESS);
 
-    EXPECT_EQ(count, line_count);
-    EXPECT_EQ(last, whole.p1);
-    EXPECT_EQ(last_time, 1.0);
+      EXPECT_EQ(count, line_count);
+      EXPECT_EQ(last, whole.p1);
+      EXPECT_EQ(last_time, 1.0);
+    }
   }
 }
 
@@ -380,19 +415,22 @@ static uint32_t check_deviation(EdgeStore& store, uint32_t piece_index) noexcept
   EXPECT_EQ(deviation == 0.0, piece.is_line());
 
   CurveRef ref = store.ref_of(piece);
-  BLPoint cubic[4];
-  curve_to_cubic(store.curve_of(ref), cubic);
+  const Curve& curve = store.curve_of(ref);
 
   double furthest = 0.0;
   for (uint32_t i = 0; i <= 32; i++) {
     double t = lerp(ref.range.t0, ref.range.t1, double(i) / 32.0);
-    BLPoint p = cubic_evaluate_precise(cubic_ref(cubic), t) * options.precision;
+    BLPoint p = evaluate_curve(curve, t) * options.precision;
     furthest = bl_max(furthest, distance_to_line(p, piece.p0, piece.p1));
   }
 
   // Quads are off by the simplify tolerance, and lines by the other one too.
   double error = 1.2 * options.simplify_tolerance * options.precision;
   EXPECT_LE(furthest, deviation + error + (piece.is_line() ? options.flatten_tolerance : 0.0));
+
+  // Times have to match as well, even if a conic is replaced by quads that have others. Ends are rounded to pixels.
+  EXPECT_LE(length(evaluate_curve(curve, ref.range.t0) * options.precision, piece.p0), error + 1.0);
+  EXPECT_LE(length(evaluate_curve(curve, ref.range.t1) * options.precision, piece.p1), error + 1.0);
 
   // Not much larger either, or it would be of no use. The control point of a quad can be up to three times as far away as
   // its curve.
@@ -441,6 +479,20 @@ TEST_CASE(geometry_snap_round_deviation) {
   uint32_t count = 0;
   for (size_t i = 0; i < store.chain_count(); i++) {
     count += check_deviation(store, uint32_t(i));
+  }
+  EXPECT_GT(count, 100u);
+
+  // Some of these parts are small enough to stay conics, others have to be split first.
+  make_conic_circle(curves, 50, 50, 30, 0.4);
+  make_conic_circle(curves + 4, 50, 50, 20, 0.0);
+
+  EdgeStore conic_store(&allocator, EdgeStoreOptions{100.0, 0.01, 1.0, 0.5});
+  EXPECT_EQ(conic_store.init(Span<const Curve>(curves, 8), Span<const Curve>()), BL_SUCCESS);
+  EXPECT_FALSE(conic_store._conics.is_empty());
+
+  count = 0;
+  for (size_t i = 0; i < conic_store.chain_count(); i++) {
+    count += check_deviation(conic_store, uint32_t(i));
   }
   EXPECT_GT(count, 100u);
 }
@@ -664,6 +716,73 @@ TEST_CASE(geometry_snap_round_twins) {
   }
 }
 
+TEST_CASE(geometry_snap_round_conic_twins) {
+  static constexpr double kPrecision = 100.0;
+
+  Curve a[4];
+  Curve b[4];
+  make_conic_circle(a, 10, 20, 100, 0.0);
+
+  // Starts somewhere else, so parts of it have other times.
+  struct Variant { double angle; bool is_reversed; };
+  const Variant variants[] = { {0.0, false}, {0.0, true}, {0.5, false}, {0.5, true}, {0.01, true} };
+
+  for (const Variant& variant : variants) {
+    make_conic_circle(b, 10, 20, 100, variant.angle);
+    if (variant.is_reversed) {
+      for (Curve& curve : b) {
+        Internal::swap(curve.vtx[0], curve.vtx[2]);
+      }
+      Internal::swap(b[0], b[3]);
+      Internal::swap(b[1], b[2]);
+    }
+
+    ArenaAllocator allocator(4096);
+    EdgeStore store(&allocator, EdgeStoreOptions{kPrecision, 0.005, 100.0, 0.5});
+    EXPECT_EQ(store.init(Span<const Curve>(a, 4), Span<const Curve>(b, 4)), BL_SUCCESS);
+
+    TEST_LOG("All of a rotated circle is shared, angle %g", variant.angle);
+    EXPECT_EQ(count_twins(store), variant.angle == 0.0 ? 4u : 8u);
+
+    TEST_LOG("Times of a twin are at the same place");
+    for (size_t i = 0; i < store.chain_count(); i++) {
+      EXPECT_EQ(store.path_mask_of(i), 3u);
+      EXPECT_EQ(store.visit_twins(i, [&](const CurvePart& first, const CurvePart& twin) noexcept -> BLResult {
+        EXPECT_EQ(twin.ref.reversed != 0u, variant.is_reversed);
+
+        for (uint32_t k = 0; k < 8; k++) {
+          CurveRef ref = first.ref;
+          ref.range = TimeRange{lerp(first.ref.range.t0, first.ref.range.t1, k / 8.0), lerp(first.ref.range.t0, first.ref.range.t1, (k + 1) / 8.0)};
+
+          CurveRef other = twin.ref_to_twin(first, ref);
+          EXPECT_LT(other.range.t0, other.range.t1);
+
+          BLPoint p0 = evaluate_curve(store.curve_of(other), variant.is_reversed ? other.range.t1 : other.range.t0);
+          BLPoint p1 = evaluate_curve(store.curve_of(other), variant.is_reversed ? other.range.t0 : other.range.t1);
+          EXPECT_LT(length(p0, evaluate_curve(store.curve_of(ref), ref.range.t0)), 1e-9);
+          EXPECT_LT(length(p1, evaluate_curve(store.curve_of(ref), ref.range.t1)), 1e-9);
+        }
+        return BL_SUCCESS;
+      }), BL_SUCCESS);
+    }
+  }
+
+  TEST_LOG("Conics are not twins of cubics, or of a slightly larger circle");
+  {
+    ArenaAllocator allocator(4096);
+    make_circle(b, 10, 20, 100);
+
+    EdgeStore store(&allocator, EdgeStoreOptions{kPrecision, 0.005, 100.0, 0.5});
+    EXPECT_EQ(store.init(Span<const Curve>(a, 4), Span<const Curve>(b, 4)), BL_SUCCESS);
+    EXPECT_EQ(count_twins(store), 0u);
+
+    make_conic_circle(b, 10, 20, 100.02, 0.0);
+    EdgeStore other_store(&allocator, EdgeStoreOptions{kPrecision, 0.005, 100.0, 0.5});
+    EXPECT_EQ(other_store.init(Span<const Curve>(a, 4), Span<const Curve>(b, 4)), BL_SUCCESS);
+    EXPECT_EQ(count_twins(other_store), 0u);
+  }
+}
+
 // Finds which of `points` are on a cubic.
 static void find_vertices_on(ArenaAllocator& allocator, ArenaVector<VertexIndex::Split>& dst, const Cubic<BLPoint>& cubic, std::initializer_list<BLPoint> points, double max_distance) noexcept {
   ArenaVector<Curve> curves;
@@ -765,6 +884,31 @@ TEST_CASE(geometry_snap_round_vertex_index) {
     EXPECT_EQ(splits.size(), 2u);
     EXPECT_LT(bl_abs(splits[0].t - t0), 1e-6);
     EXPECT_LT(bl_abs(splits[1].t - (1.0 - t0)), 1e-6);
+  }
+
+  TEST_LOG("Vertices on a conic are found as well");
+  {
+    Conic<BLPoint> conic(BLPoint(0, 0), BLPoint(50, 120), BLPoint(100, 0), 3.0);
+    BLPoint on_conic[] = {
+      eval_conic_precise(conic.vtx, conic.w, BLPoint(0.2, 0.2)),
+      eval_conic_precise(conic.vtx, conic.w, BLPoint(0.85, 0.85)),
+      BLPoint(50, 50)
+    };
+
+    Curve curves[3];
+    for (size_t i = 0; i < 3; i++) {
+      curves[i] = make_line(on_conic[i].x, on_conic[i].y, -500, -500);
+    }
+
+    VertexIndex vertices;
+    EXPECT_EQ(vertices.init(&allocator, Span<const Curve>(curves, 3), Span<const Curve>()), BL_SUCCESS);
+
+    bool is_start_shared;
+    bool is_end_shared;
+    EXPECT_EQ(vertices.find_on(&allocator, splits, conic_ref(conic), kMaxDistance, kMaxDistance, is_start_shared, is_end_shared), BL_SUCCESS);
+    EXPECT_EQ(splits.size(), 2u);
+    EXPECT_LT(bl_abs(splits[0].t - 0.2), 1e-6);
+    EXPECT_LT(bl_abs(splits[1].t - 0.85), 1e-6);
   }
 
   TEST_LOG("Quads and cubics are split exactly at the vertices, without gaps");

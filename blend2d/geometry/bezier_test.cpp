@@ -384,6 +384,41 @@ TEST_CASE(geometry_conic_split) {
   }
 }
 
+TEST_CASE(geometry_conic_split_between) {
+  static constexpr double kWeights[] = { 0.125, 0.7071067811865476, 1.0, 2.5, 8.0 };
+  static constexpr double kRanges[][2] = { {0.0, 1.0}, {0.0, 0.3}, {0.3, 1.0}, {0.2, 0.9} };
+
+  for (double w : kWeights) {
+    Conic<BLPoint> curve(BLPoint(3.0, 5.0), BLPoint(80.0, 120.0), BLPoint(130.0, -20.0), w);
+
+    for (const auto& range : kRanges) {
+      double t0 = range[0];
+      double t1 = range[1];
+
+      Conic<BLPoint> part;
+      conic_split_between(conic_ref(curve), conic_out(part), t0, t1);
+
+      // Parameters of the part are not proportional to those of the curve.
+      double ratio = Math::sqrt(conic_weight_at(w, t0) / conic_weight_at(w, t1));
+      for (uint32_t i = 0; i <= 16; i++) {
+        double t = double(i) / 16.0;
+        double u = lerp(t0, t1, t * ratio / (t * ratio + (1.0 - t)));
+        EXPECT_LE(length(eval_conic_precise(part.vtx, part.w, BLPoint(t, t)), eval_conic_precise(curve.vtx, w, BLPoint(u, u))), 1e-9);
+      }
+    }
+
+    // Derivatives match the difference between close points.
+    constexpr double kStep = 1e-6;
+    for (uint32_t i = 1; i < 16; i++) {
+      double t = double(i) / 16.0;
+      BLPoint a = eval_conic_precise(curve.vtx, w, BLPoint(t - kStep, t - kStep));
+      BLPoint b = eval_conic_precise(curve.vtx, w, BLPoint(t + kStep, t + kStep));
+      BLPoint derivative = conic_derivative_at(conic_ref(curve), t);
+      EXPECT_LE(length((b - a) * (0.5 / kStep), derivative), 1e-6 * (1.0 + magnitude(derivative)));
+    }
+  }
+}
+
 // Squared distance of point `p` from the line segment `[a, b]` (clamped to the segment endpoints).
 static double conic_test_dist_sq_point_seg(BLPoint p, BLPoint a, BLPoint b) noexcept {
   BLPoint ab = b - a;
